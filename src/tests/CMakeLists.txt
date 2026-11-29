@@ -11,11 +11,15 @@ add_executable(tests
     video_core/unswizzle_workers.cpp
     video_core/block_linear_swizzle.cpp
     video_core/aftermath_dump.cpp
+    video_core/cdma_pusher_teardown.cpp
+    video_core/cdma_pusher_wait_stop.cpp
+    video_core/host1x_test_process.h
     video_core/frame_dump_schedule.cpp
     video_core/frame_dump_decode.cpp
     video_core/frame_gen_generations.cpp
     video_core/frame_pacer.cpp
     video_core/nx2_stutter_trace.cpp
+    video_core/depth_image_reuse.cpp
     video_core/back_idle_trace.cpp
     video_core/list_macro_trace.cpp
     video_core/host_mip_limits.cpp
@@ -25,18 +29,25 @@ add_executable(tests
     video_core/semaphore_waiters.cpp
     video_core/hdr_output.cpp
     video_core/host_vsync.cpp
+    video_core/present_recovery.cpp
     core/mii_model.cpp
+    core/address_space.cpp
     core/nx2_streamplay.cpp
     core/nx2_gpu_only_regions.cpp
+    core/nx2_hdr_notifications.cpp
     core/nx2_video_ready.cpp
     core/general_channel.cpp
     core/home_menu.cpp
+    core/window_system.cpp
     core/native_home_bootstrap.cpp
     core/kernel_finish_termination.cpp
     core/nx2_thread_stats.cpp
     core/nx2_debug_server.cpp
     core/nx2_zip.cpp
     core/nx2_present_pacer.cpp
+    core/nx2_present_queue.cpp
+    core/nx2_syncpoint_allocator.cpp
+    core/nvdrv_syncpoint_complete.cpp
     core/nx2_fence_action.cpp
     core/nx2_frame_interval.cpp
     core/ldn_lan_protocol.cpp
@@ -78,6 +89,7 @@ add_executable(tests
     core/builtin_patches.cpp
     core/cheat_parser.cpp
     core/builtin_font_glyphs.cpp
+    core/system_test_context.cpp
     core/system_test_context.h
     video_core/ampere_branch_modifiers.cpp
     video_core/ampere_fast_fusion_logged.cpp
@@ -97,6 +109,7 @@ add_executable(tests
     core/nx_archive.cpp
     frontend_common/nx_archive.cpp
     core/vfs_vector.cpp
+    core/vfs_real.cpp
     core/kip_ini.cpp
     core/add_on_application_id.cpp
     core/ncz_cache.cpp
@@ -112,18 +125,22 @@ add_executable(tests
     video_core/ampere_logged_textures.cpp
     video_core/native_texture_header_index.cpp
     video_core/texture_alias_ticks.cpp
+    video_core/texture_cache_gob_layout.cpp
+    video_core/image_view_slots.cpp
     video_core/sampled_views.cpp
     video_core/texture_handles.cpp
     video_core/ampere_selevet_modes.cpp
     video_core/ampere_selevet_spills.cpp
     video_core/blit_dither.cpp
     video_core/maxwell_numeric.cpp
+    video_core/maxwell_r2p.cpp
     video_core/maxwell_permute_lod.cpp
     video_core/submission_policy.cpp
     video_core/native_pending_policy.cpp
     video_core/framebuffer_clear_layers.cpp
     video_core/framebuffer_limits.cpp
     video_core/descriptor_limits.cpp
+    video_core/device_buffer_pool.cpp
     video_core/device_memory_asid.cpp
     video_core/unbacked_fallback.cpp
     video_core/eviction_age.cpp
@@ -135,22 +152,28 @@ add_executable(tests
     video_core/ampere_fast_fusion.cpp
     video_core/ampere_async_copy.cpp
     video_core/ampere_trap_guards.cpp
+    video_core/astc_bcn_batches.cpp
     video_core/async_draw_policy.cpp
     video_core/bounded_store.cpp
     video_core/pipeline_eviction_policy.cpp
     video_core/async_shader_emission.cpp
     video_core/oot_network.cpp
     video_core/page_filter.cpp
+    video_core/query_flush_race.cpp
     video_core/query_stream.cpp
     video_core/pipeline_optimization.cpp
     video_core/spirv_atomic_retry.cpp
     video_core/spirv_storage_alignment.cpp
     video_core/spirv_fragment_shuffle.cpp
+    video_core/phi_identity_operand.cpp
     video_core/mesh_fallback.cpp
     video_core/mesh_vertex_input.cpp
     video_core/multi_range_refresh.cpp
     video_core/command_fetch_order.cpp
     video_core/gpu_trace.cpp
+    video_core/nx2_render_follower.cpp
+    video_core/buffer_arena.cpp
+    video_core/nx2_render_view.cpp
     video_core/gpu_written_pages.cpp
     video_core/nx2_semaphore_mirror.cpp
     video_core/command_writer.cpp
@@ -160,7 +183,9 @@ add_executable(tests
     video_core/safe_command_reads.cpp
     video_core/pending_maps.cpp
     video_core/maxwell_fast_method.cpp
+    video_core/nx2_fast_draw_landing.cpp
     hid_core/emulated_controller_config.cpp
+    hid_core/npad_assignment.cpp
     hid_core/sensor_info.cpp
     common/flat_allocator.cpp
     common/paged_scalar.cpp
@@ -203,9 +228,11 @@ add_executable(tests
     video_core/spirv_software_matrix.cpp
     video_core/spirv_program_name.cpp
     video_core/spirv_builtin_capabilities.cpp
+    video_core/spirv_frag_depth_d24.cpp
     video_core/spirv_min_max_denorms.cpp
     video_core/spirv_nan_safe_min_max.cpp
     video_core/spirv_scalar_constants.cpp
+    video_core/spirv_emit_twice.cpp
     video_core/ssa_fixed_variables.cpp
     video_core/virtual_range_cache.cpp
     video_core/ocarina_upscale.cpp
@@ -222,11 +249,13 @@ add_executable(tests
     common/fibers.cpp
     common/fs_iterate.cpp
     frontend_common/install_keys.cpp
+    frontend_common/play_time.cpp
     common/game_presets.cpp
     common/host_memory.cpp
     common/host_memory_failure.cpp
     common/host_memory_test_access.h
     core/host_memory_failure.cpp
+    common/library_exceptions.cpp
     common/memory_detect.cpp
     common/multi_level_page_table.cpp
     common/nextendo.cpp
@@ -239,7 +268,6 @@ add_executable(tests
     common/scratch_buffer.cpp
     common/slot_vector.cpp
     common/sparse_large_vector.cpp
-    common/undefined_fix.cpp
     common/unique_function.cpp
     common/zstd_compression.cpp
     core/core_timing.cpp
@@ -263,6 +291,7 @@ add_executable(tests
     core/internal_network/network.cpp
     core/bsd_sockopt_ipc.cpp
     core/bsd_ipv6_ipc.cpp
+    core/bsd_airplane_loopback_ipc.cpp
     core/ipv6_sockets.cpp
     core/numeric_name_info.cpp
     core/numeric_name_info_ipc.cpp
@@ -279,6 +308,7 @@ add_executable(tests
     video_core/vp9_range_encoder.cpp
     video_core/nx2_gpu_mapping.cpp
     video_core/vertex_repack.cpp
+    video_core/vk_texel_buffer_range.cpp
     video_core/ampere_lowering.cpp
     video_core/ampere_geometry.cpp
     video_core/ampere_i2f.cpp
@@ -292,6 +322,7 @@ add_executable(tests
     video_core/turing_macro_effects.cpp
     video_core/turing_macro_ram.cpp
     video_core/uniform_stream_reuse.cpp
+    video_core/vk_stream_ring.cpp
     video_core/usage_tracker.cpp
     video_core/nx2_backx.cpp
     video_core/vertex_input_cache.cpp
@@ -335,12 +366,14 @@ target_link_libraries(ncz_tests PRIVATE common OpenSSL::Crypto zstd::zstd
 add_test(NAME ncz_tests COMMAND ncz_tests)
 
 if (TARGET dynarmic::dynarmic)
-    target_sources(tests PRIVATE core/jit_codegen_options.cpp core/jit_ordered_loads.cpp core/window_trace.cpp)
+    target_sources(tests PRIVATE core/jit_codegen_options.cpp core/jit_ordered_loads.cpp
+        core/jit_vector_round_int16.cpp core/window_trace.cpp)
     target_link_libraries(tests PRIVATE dynarmic::dynarmic)
 endif()
 
 target_compile_definitions(tests PRIVATE
-    LICHII_NX_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/core/nx_fixtures")
+    LICHII_NX_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/core/nx_fixtures"
+    LICHII_TESTS_LOG_DIR="${CMAKE_CURRENT_BINARY_DIR}/test-log")
 
 add_test(NAME tests COMMAND tests)
 
@@ -395,6 +428,30 @@ add_executable(log_file_flush_tests
     common/log_file_flush.cpp)
 target_link_libraries(log_file_flush_tests PRIVATE common Catch2::Catch2WithMain)
 add_test(NAME log_file_flush_tests COMMAND log_file_flush_tests)
+
+# One process per test case: the log backend is made once per process.
+add_executable(log_file_lock_tests
+    common/log_file_lock.cpp)
+target_link_libraries(log_file_lock_tests PRIVATE common Catch2::Catch2WithMain)
+add_test(NAME log_file_lock_parents
+    COMMAND log_file_lock_tests "The log folder is created with its missing parents")
+add_test(NAME log_file_lock_live
+    COMMAND log_file_lock_tests "A second Lichii leaves a log another one still writes")
+add_test(NAME log_file_lock_third
+    COMMAND log_file_lock_tests "A third Lichii takes the next free log")
+add_test(NAME log_file_lock_full
+    COMMAND log_file_lock_tests "A Lichii that finds every log held keeps no log file")
+# The live cases wait for child processes: fail instead of hanging the run if one never ends.
+set_tests_properties(log_file_lock_parents log_file_lock_live log_file_lock_third
+    log_file_lock_full PROPERTIES TIMEOUT 60)
+# Catch2 exits with 4 when its only case skips (no posix_spawn on Windows): report it as skipped.
+# Only from Catch2 3.7.1 on, where failed assertions exit with 42: before that the exit code was
+# their count, and four failures would have read as a skip. The bundled Catch2 defines no version
+# here and is newer; a system one says which it is.
+if (NOT DEFINED Catch2_VERSION OR NOT Catch2_VERSION VERSION_LESS 3.7.1)
+    set_tests_properties(log_file_lock_parents log_file_lock_live log_file_lock_third
+        log_file_lock_full PROPERTIES SKIP_RETURN_CODE 4)
+endif()
 
 if (TARGET SDL3::SDL3)
     add_executable(sdl_window_state_tests lichii_cmd/sdl_window_state.cpp)
