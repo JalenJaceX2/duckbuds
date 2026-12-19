@@ -4,19 +4,29 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <list>
 #include <mutex>
 #include <optional>
+#include <stop_token>
+#include <thread>
 
 #include "common/common_types.h"
+#include "common/intrusive_list.h"
+
+namespace VideoCommon::GpuTrace {
+struct StateAccess;
+}
 
 namespace Tegra {
 
 namespace Host1x {
 
 class SyncpointManager {
+    friend struct ::VideoCommon::GpuTrace::StateAccess;
+
 public:
     static constexpr size_t NUM_MAX_SYNCPOINTS = 192;
 
@@ -74,7 +84,14 @@ public:
 
     void WaitGuest(u32 syncpoint_id, u32 expected_value);
 
+    /// Waits for the published guest value, even if its registered actions are still running.
+    [[nodiscard]] bool WaitGuestUntil(u32 syncpoint_id, u32 expected_value,
+                                      std::chrono::steady_clock::time_point deadline);
+
     void WaitHost(u32 syncpoint_id, u32 expected_value);
+
+    /// As WaitHost, until the value is reached or stop_token is stopped: true if it was reached.
+    bool WaitHost(u32 syncpoint_id, u32 expected_value, const std::stop_token& stop_token);
 
     bool IsReadyGuest(u32 syncpoint_id, u32 expected_value) const {
         return syncpoints_guest[syncpoint_id].load(std::memory_order_acquire) >= expected_value;
@@ -86,7 +103,7 @@ public:
 
 private:
     void Increment(std::atomic<u32>& syncpoint, std::condition_variable& wait_cv,
-                   std::list<RegisteredAction>& action_storage,
+                   std::atomic<u32>& wait_waiters, std::list<RegisteredAction>& action_storage,
                    std::optional<u32> mirrored_id = std::nullopt);
 
     ActionHandle RegisterAction(std::atomic<u32>& syncpoint,
@@ -95,7 +112,15 @@ private:
 
     void DeregisterAction(std::list<RegisteredAction>& action_storage, const ActionHandle& handle);
 
-    void Wait(std::atomic<u32>& syncpoint, std::condition_variable& wait_cv, u32 expected_value);
+    void Wait(std::atomic<u32>& syncpoint, std::condition_variable& wait_cv,
+              std::atomic<u32>& wait_waiters, u32 expected_value);
+
+    /// Due actions an Increment took out of storage and runs after releasing `guard`.
+    struct DueActions : Common::IntrusiveListBaseNode<DueActions> {
+        std::list<RegisteredAction> pending; ///< Not started yet; a cancel removes them.
+        ActionHandle running{};              ///< The one being called now, 0 between calls.
+        std::thread::id thread{std::this_thread::get_id()};
+    };
 
     std::array<std::atomic<u32>, NUM_MAX_SYNCPOINTS> syncpoints_guest{};
     std::array<std::atomic<u32>, NUM_MAX_SYNCPOINTS> syncpoints_host{};
@@ -106,8 +131,13 @@ private:
     std::mutex guard;
     u64 last_action_id{};
     GuestMirror guest_mirror; ///< Guarded by `guard`.
+    Common::IntrusiveListBaseTraits<DueActions>::ListType due_actions; ///< Guarded by `guard`.
     std::condition_variable wait_guest_cv;
     std::condition_variable wait_host_cv;
+    std::condition_variable action_done_cv;
+    std::atomic<u32> wait_guest_waiters{0};
+    std::atomic<u32> wait_host_waiters{0};
+    std::atomic<u32> action_done_waiters{0};
 };
 
 } // namespace Host1x

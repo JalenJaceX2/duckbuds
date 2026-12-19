@@ -53,16 +53,34 @@ public:
     bool IsLocked() const noexcept;
     void UnregisterDummyThreadForWakeup(KThread* thread) noexcept;
     void RegisterDummyThreadForWakeup(KThread* thread) noexcept;
-    void WakeupWaitingDummyThreads(KernelCore& kernel) noexcept;
+    /// Marks woken dummy threads runnable under KSpinLock and queues sleeping ones for
+    /// post-unlock notification. Returns true iff NotifyDeferredDummyThreads() must run.
+    bool WakeupWaitingDummyThreads(KernelCore& kernel) noexcept;
+    static void NotifyDeferredDummyThreads() noexcept;
+
+    void IncrementPinnedThreadCount() noexcept {
+        ++m_pinned_thread_count;
+    }
+    void DecrementPinnedThreadCount() noexcept {
+        DEBUG_ASSERT(m_pinned_thread_count > 0);
+        --m_pinned_thread_count;
+    }
 
 private:
     friend class KScopedSchedulerLock;
     friend class KScopedSchedulerLockAndSleep;
 
-    std::atomic_bool m_scheduler_update_needed{};
+    static constexpr u64 AllCoresMask = (1ULL << Core::Hardware::NUM_CPU_CORES) - 1;
+    static constexpr u64 DummyUpdateBit = 1ULL << 63;
+
+    u64 m_dirty_core_mask{};
+    u64 m_idle_scan_mask{};
+    u64 m_idle_core_mask{AllCoresMask};
+    u32 m_pinned_thread_count{0};
+    s64 m_schedule_sequence{0};
     KSchedulerPriorityQueue m_priority_queue;
     LockType m_scheduler_lock;
-    std::mutex m_global_list_guard;
+    alignas(64) std::mutex m_global_list_guard;
     /// Lists dummy threads pending wakeup on lock release
     ThreadList m_woken_dummy_threads;
     /// Lists all thread ids that aren't deleted/etc.

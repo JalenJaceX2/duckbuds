@@ -6,6 +6,7 @@
 #pragma once
 
 #include <memory>
+#include <span>
 
 #include "video_core/query_cache/query_cache_base.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
@@ -16,6 +17,7 @@ class RasterizerInterface;
 
 namespace VideoCommon {
 class StreamerInterface;
+struct SyncValuesStruct;
 }
 
 namespace Vulkan {
@@ -24,6 +26,17 @@ class Scheduler;
 class StagingBufferPool;
 
 struct QueryCacheRuntimeImpl;
+
+/// EDEN_NX2_RENDER_QUERY_SYNC_E: a buffer the back obtained at a posted fence or wait for idle
+/// for the value syncs GPURender runs there: guest bytes [begin, begin + bytes) at offset.
+struct QuerySyncTarget {
+    DAddr begin;
+    u64 bytes;
+    VkBuffer buffer;
+    u64 offset;
+};
+/// GPURender, while it plays such an op: its targets (null otherwise).
+inline thread_local const std::vector<QuerySyncTarget>* t_query_sync_targets{};
 
 class QueryCacheRuntime {
 public:
@@ -37,9 +50,36 @@ public:
     ~QueryCacheRuntime();
 
     template <typename SyncValuesType>
-    void SyncValues(std::span<SyncValuesType> values, VkBuffer base_src_buffer = VkBuffer{});
+    void SyncValues(std::span<SyncValuesType> values, VkBuffer base_src_buffer = VkBuffer{},
+                    bool force_host_sync = false);
+
+    [[nodiscard]] bool HasRegisteredGuestSync(
+        std::span<const VideoCommon::SyncValuesStruct> values) const;
+
+    [[nodiscard]] bool HasRegisteredSamplesSync(std::span<const DAddr> addresses) const;
+
+    /// Checks Payload and ZPassPixelCount64 pending syncs under a single buffer_cache.mutex lock.
+    /// Returns bitmask of pruned QueryType bits (Payload and/or ZPassPixelCount64).
+    [[nodiscard]] u64 TryPruneUnregisteredSyncs(
+        bool check_guest, std::span<const VideoCommon::SyncValuesStruct> guest_values,
+        bool check_samples);
+
+    void MarkHcrUsed() noexcept;
+
+    [[nodiscard]] bool IsHcrUsed() const noexcept;
+
+    void SyncSingleHostQueryForHcr(VideoCommon::QueryBase* query);
+
+    void SyncHostQueriesOnBufferCreated(std::span<VideoCommon::HostQueryBase* const> queries);
+
+    void SetFastStateHooks(bool* hcr_active_hook, bool* zpass_active_hook) noexcept;
 
     void Barriers(bool is_prebarrier);
+
+    /// Coalesce QueryCacheRuntime::Barriers(false) with RasterizerVulkan::WaitForIdle()'s
+    /// WFI_BARRIER when NotifyWFI syncs pending queries.
+    void BeginCoalescedWfi(VkPipelineStageFlags wfi_flags) noexcept;
+    [[nodiscard]] bool EndCoalescedWfi() noexcept;
 
     void EndHostConditionalRendering();
 
@@ -56,6 +96,10 @@ public:
     VideoCommon::StreamerInterface* GetStreamerInterface(VideoCommon::QueryType query_type);
 
     void Bind3DEngine(Tegra::Engines::Maxwell3D* maxwell3d);
+
+    void ClearDeferredQueryWfi();
+
+    [[nodiscard]] bool TryDeferWfiInRenderPass();
 
     template <typename Func>
     void View3DRegs(Func&& func);

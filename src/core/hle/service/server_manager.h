@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <list>
 #include <mutex>
@@ -26,6 +27,7 @@ namespace Kernel {
 class KEvent;
 class KServerPort;
 class KServerSession;
+class KThread;
 } // namespace Kernel
 
 namespace Service {
@@ -59,13 +61,15 @@ public:
     void SetDeferralCancelHandler(DeferralCancelHandler&& handler);
 
     Result LoopProcess();
+    /// Instead of LoopProcess, when the kernel refuses to run the server: stops the additional
+    /// host threads, so nothing serves requests, and the destructor waits for no loop.
+    void SkipLoop();
     void StartAdditionalHostThreads(const char* name, size_t num_threads);
 
     static void RunServer(std::unique_ptr<ServerManager>&& server);
 
 private:
-    void LinkToDeferredList(MultiWaitHolder* holder);
-    void LinkDeferred();
+    void LinkToDeferredList(MultiWaitHolder* holder, bool prioritize = false);
     MultiWaitHolder* WaitSignaled();
     Result Process(MultiWaitHolder* holder);
     bool WaitAndProcessImpl();
@@ -90,8 +94,10 @@ private:
     DeferralCancelHandler m_deferral_cancel_handler{};
 
     // Deferred wait list
-    std::mutex m_deferred_list_mutex{};
+    Common::NativeMutex m_deferred_list_mutex{};
     MultiWait m_deferred_list{};
+    bool m_waiting_in_wait_any{};
+    std::atomic<Kernel::KThread*> m_single_thread_owner{};
 
     // Guest state tracking
     MultiWait m_multi_wait{};
@@ -101,8 +107,8 @@ private:
     /// each signals the deferral event once its client closes. Guarded by m_deferred_list_mutex.
     std::list<Session*> m_deferred_sessions{};
     /// Counts the deferral events handled, each of which takes the deferred session list.
-    /// Guarded by m_deferred_list_mutex.
-    u64 m_deferral_epoch{};
+    /// Incremented under m_deferred_list_mutex; read lock-free with acquire on the hot path.
+    std::atomic<u64> m_deferral_epoch{};
     std::optional<MultiWaitHolder> m_wakeup_holder{};
     std::optional<MultiWaitHolder> m_deferral_holder{};
 
@@ -110,6 +116,7 @@ private:
     Common::Event m_stopped{};
     std::vector<std::jthread> m_threads{};
     std::stop_source m_stop_source{};
+    bool m_loop_skipped{};
 };
 
 } // namespace Service

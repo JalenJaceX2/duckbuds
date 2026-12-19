@@ -527,13 +527,19 @@ class SettingsFragmentPresenter(
     // TODO(crueter): sub-submenus?
     private fun addGraphicsSettings(sl: ArrayList<SettingsItem>) {
         sl.apply {
-            add(IntSetting.RENDERER_RESOLUTION.key)
+            val programId = settingsViewModel.game?.programId
+            if (programId != null && NativeConfig.isResolutionScaleLocked(programId)) {
+                add(HeaderSetting(R.string.renderer_resolution_locked))
+            } else {
+                add(IntSetting.RENDERER_RESOLUTION.key)
+            }
             add(IntSetting.RENDERER_VSYNC.key)
             add(IntSetting.RENDERER_SCALING_FILTER.key)
             if (isSharpnessScalingFilterSelected()) {
                 add(IntSetting.FSR_SHARPENING_SLIDER.key)
             }
             add(IntSetting.RENDERER_ANTI_ALIASING.key)
+            add(IntSetting.OOT_ANTI_ALIASING.key)
 
             add(HeaderSetting(R.string.advanced))
 
@@ -1525,7 +1531,9 @@ class SettingsFragmentPresenter(
 
             add(HeaderSetting(R.string.cpu))
 
-            add(IntSetting.CPU_BACKEND.key)
+            if (NativeLibrary.isNceSupported()) {
+                add(IntSetting.CPU_BACKEND.key)
+            }
             add(IntSetting.CPU_ACCURACY.key)
             add(BooleanSetting.USE_AUTO_STUB.key)
             add(SettingsItem.FASTMEM_COMBINED)

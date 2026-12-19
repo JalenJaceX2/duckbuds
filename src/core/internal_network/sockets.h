@@ -13,6 +13,7 @@
 #include <optional>
 #include <span>
 #include <utility>
+#include <vector>
 
 #include "common/common_types.h"
 #include "core/internal_network/network.h"
@@ -22,6 +23,14 @@
 namespace Network {
 
 struct ProxyPacket;
+
+/// IPPROTO_IPV6 options of an INET6 socket, each an int
+enum class Ipv6Option {
+    V6Only,
+    UnicastHops,
+    MulticastHops,
+    MulticastLoop,
+};
 
 class SocketBase {
 public:
@@ -85,6 +94,8 @@ public:
 
     virtual Errno SetReuseAddr(bool enable) = 0;
 
+    virtual Errno SetReusePort(bool enable) = 0;
+
     virtual Errno SetKeepAlive(bool enable) = 0;
 
     virtual Errno SetBroadcast(bool enable) = 0;
@@ -101,9 +112,15 @@ public:
 
     virtual Errno SetNonBlock(bool enable) = 0;
 
+    virtual Errno SetIpv6Option(Ipv6Option option, s32 value) = 0;
+
+    virtual std::pair<s32, Errno> GetIpv6Option(Ipv6Option option) = 0;
+
     virtual std::pair<Errno, Errno> GetPendingError() = 0;
 
     virtual std::pair<bool, Errno> GetReuseAddr() = 0;
+
+    virtual std::pair<bool, Errno> GetReusePort() = 0;
 
     virtual std::pair<bool, Errno> GetNoDelay() = 0;
 
@@ -170,6 +187,8 @@ public:
 
     Errno SetReuseAddr(bool enable) override;
 
+    Errno SetReusePort(bool enable) override;
+
     Errno SetKeepAlive(bool enable) override;
 
     Errno SetBroadcast(bool enable) override;
@@ -186,12 +205,18 @@ public:
 
     Errno SetNonBlock(bool enable) override;
 
+    Errno SetIpv6Option(Ipv6Option option, s32 value) override;
+
+    std::pair<s32, Errno> GetIpv6Option(Ipv6Option option) override;
+
     template <typename T>
     Errno SetSockOpt(SOCKET fd, int level, int option, T value);
 
     std::pair<Errno, Errno> GetPendingError() override;
 
     std::pair<bool, Errno> GetReuseAddr() override;
+
+    std::pair<bool, Errno> GetReusePort() override;
 
     std::pair<bool, Errno> GetNoDelay() override;
 
@@ -237,12 +262,29 @@ private:
     /// Bumped each time the host socket starts or stops being nonblocking only for calls given
     /// FLAG_MSG_DONTWAIT, the socket's mode being blocking; odd while it is.
     std::atomic<u64> dont_wait_epoch{0};
+
+    // Winsock has no SO_REUSEPORT. Its SO_REUSEADDR lets sockets share a port as the guest's
+    // SO_REUSEPORT does, so the host option is set while the guest has either option set.
+
+    /// Guards reuse_addr, reuse_port and the host's SO_REUSEADDR.
+    std::mutex reuse_mutex;
+    bool reuse_addr = false;
+    bool reuse_port = false;
 #endif
 
     /// The mode SetNonBlock gave the socket.
     std::atomic_bool is_non_blocking{false};
+    /// EDEN_NX2_PLUGIN: bytes the plugin asked to send before the guest's first byte on this
+    /// connection (LICHII_SOCKET_CONNECT prologue). Guarded by plugin_prologue_mutex.
+    std::mutex plugin_prologue_mutex;
+    std::vector<u8> plugin_prologue;
+    std::atomic_bool plugin_prologue_owed{false};
+    /// Sends what plugin_prologue still owes; SUCCESS once nothing is owed.
+    Errno FlushPluginPrologue(int flags);
     /// The type Initialize gave the socket (Unspecified for an accepted one).
     Type socket_type = Type::Unspecified;
+    /// The domain Initialize gave the socket, or the listening socket's for an accepted one.
+    Domain socket_domain = Domain::INET;
 };
 
 std::pair<s32, Errno> Poll(std::vector<PollFD>& poll_fds, s32 timeout);

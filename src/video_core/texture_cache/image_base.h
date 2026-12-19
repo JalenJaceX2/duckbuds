@@ -60,8 +60,31 @@ enum class ImageFlagBits : u32 {
     /// device memory when the guest memory under it can hold data (Image::BindTiles), and only
     /// the parts written are uploaded.
     SparseTiles = 1 << 23,
+    /// Its own address space mapped it to more than one device range when it was made (with
+    /// Sparse only when the texture says so).
+    NonContiguous = 1 << 24,
+    GuestReplacedContents = 1 << 25,
+    CompactLayers = 1 << 26,
+    /// A large array over the dense limit that the allocator backed anyway (a unified-memory device
+    /// has nowhere else to put it): its layers are uploaded as they are written like the sparse
+    /// ones, where a full upload of it is over a gigabyte.
+    StreamedLayers = 1 << 27,
 };
 DECLARE_ENUM_FLAG_OPERATORS(ImageFlagBits)
+
+/// A layer is found by its offset from the image's start, which an image the guest mapped in more
+/// than one piece does not have: its writes upload whole.
+[[nodiscard]] constexpr bool LayersByOffset(ImageFlagBits flags) noexcept {
+    return False(flags & ImageFlagBits::NonContiguous);
+}
+
+/// A large array the allocator admitted over the dense limit streams the layers it is written to,
+/// as the sparse ones do, unless the host holds it in a format the guest did not write.
+[[nodiscard]] constexpr bool UploadsAdmittedLayers(ImageFlagBits flags) noexcept {
+    constexpr ImageFlagBits excluded = ImageFlagBits::Converted | ImageFlagBits::Unbacked |
+                                       ImageFlagBits::Sparse | ImageFlagBits::Remapped;
+    return True(flags & ImageFlagBits::StreamedLayers) && False(flags & excluded);
+}
 
 struct ImageViewInfo;
 
@@ -104,7 +127,7 @@ struct ImageBase {
 
     ImageInfo info;
 
-    u32 guest_size_bytes = 0;
+    u64 guest_size_bytes = 0;
     u32 unswizzled_size_bytes = 0;
     u32 converted_size_bytes = 0;
     u32 scale_rating = 0;
@@ -116,6 +139,10 @@ struct ImageBase {
     /// CpuModified. Empty while CpuModified means all of it that can hold data.
     std::vector<std::pair<u64, u64>> dirty_ranges;
     u64 scale_tick = 0;
+    u64 rescale_change_tick = 0; ///< frame_tick + 1 of the last ScaleUp/ScaleDown that changed it
+    u32 flip_streak = 0; ///< scale changes in a row, each within 120 frames of the one before
+    u32 native_pin = 0;  ///< TextureCache::pin_generation while pinned at 1x (rescale_pin)
+    u64 main_tick = 0;   ///< frame_tick + 1 of the last upscale that took it (TextureCache::IsMain)
     bool has_scaled = false;
 
     /// The channel and GPU address space whose page table RegisterImage put the image in.
@@ -133,7 +160,19 @@ struct ImageBase {
     /// At least the newest modification_tick among aliased_images (raised when an alias's tick is
     /// set or an alias is added): SynchronizeAliases has nothing to do while it is not newer.
     u64 newest_alias_tick = 0;
+    /// The cache's modification counter when the image took its contents from guest memory or
+    /// other images (made, or uploaded again), or a clear replaced all of them: write-backs noted
+    /// after it are bytes it holds older copies of, unless it rendered over them itself (which the
+    /// cache can't tell from a render elsewhere in it).
+    u64 load_tick = 0;
+    /// frame_tick + 1 of the first frame a render pass other than a clear wrote it, or 0.
+    u64 first_written_frame = 0;
+    bool xenoblade_gob_view = false;
+    /// Levels whose every layer a shader last wrote through a storage view. Any other GPU write
+    /// (render pass, clear, copy, alias copy) and an upload from guest memory clear them.
+    u32 storage_written_levels = 0;
     size_t lru_index = SIZE_MAX;
+    u64 last_lru_tick = ~u64{0};
 
     std::array<u32, MAX_MIP_LEVELS> mip_level_offsets{};
 
@@ -176,9 +215,52 @@ struct ImageAllocBase {
 
 bool AddImageAlias(ImageBase& lhs, ImageBase& rhs, ImageId lhs_id, ImageId rhs_id);
 
+/// Records a shader's storage write through `range`, given the levels written before it: a write
+/// over every layer adds its levels, a partial one keeps what the other layers held.
+void NoteStorageWrite(ImageBase& image, u32 levels_before, const SubresourceRange& range) noexcept;
+
+/// Whether every level `range` covers holds a shader's storage writes and nothing newer.
+[[nodiscard]] bool HoldsStorageWrites(const ImageBase& image,
+                                      const SubresourceRange& range) noexcept;
+
+/// Whether a guest CPU read of this GPU-written image downloads it, instead of trusting what its
+/// first read left in guest memory (later downloads are queued only when a view is bound anew).
+/// With `small_readbacks`, images of at most 4 KiB always download: The Duskbloods writes its
+/// 8x1 RG32F auto-exposure ring with 2D blits, which bind no view, so each slot kept its
+/// first-read value and the light intensity built from it flickered every 4th frame. Usually
+/// the download PrepareImage queues at the write lands first (AsyncReadbackLands) and the read
+/// finds nothing GPU-modified; this covers a read that comes before it.
+[[nodiscard]] inline bool CpuReadDownloads(const ImageBase& image, bool small_readbacks) noexcept {
+    return !image.info.forced_flushed || (small_readbacks && image.guest_size_bytes <= 0x1000);
+}
+
+/// Whether an asynchronous download of a small readback image (CpuReadDownloads), staged at
+/// modification tick `download_tick`, leaves guest memory with the image's current contents
+/// once written back, so the image is no longer GPU-modified. Not once the GPU wrote it again
+/// or the guest wrote its memory, or it was uploaded again since (RefreshContents sets load_tick
+/// to the counter, which the staged write then raised above it).
+[[nodiscard]] inline bool AsyncReadbackLands(const ImageBase& image, u64 download_tick,
+                                             bool small_readbacks) noexcept {
+    return small_readbacks && image.guest_size_bytes <= 0x1000 &&
+           image.modification_tick == download_tick && image.load_tick < download_tick &&
+           False(image.flags & ImageFlagBits::CpuModified);
+}
+
+/// Whether the write-back of a small readback image's async download, staged at
+/// `download_tick`, is skipped because the GPU wrote the image since: a synchronous read may
+/// already have put the newer data in guest memory, and either a newer download is queued or
+/// GpuModified makes the next read download. Also once it was uploaded again since
+/// (load_tick >= download_tick), so the snapshot is older than the guest's bytes.
+[[nodiscard]] inline bool SkipStaleReadbackWriteBack(const ImageBase& image, u64 download_tick,
+                                                     bool small_readbacks) noexcept {
+    return small_readbacks && image.guest_size_bytes <= 0x1000 &&
+           (image.modification_tick != download_tick || image.load_tick >= download_tick);
+}
+
 /// Sets an image's modification tick and raises its aliases' newest_alias_tick to it.
 template <typename Images>
 void SetModificationTick(Images& images, ImageBase& image, u64 tick) {
+    image.flags &= ~ImageFlagBits::GuestReplacedContents;
     image.modification_tick = tick;
     for (const AliasedImage& alias : image.aliased_images) {
         u64& newest = images[alias.id].newest_alias_tick;

@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include <QPushButton>
 #include <QWidget>
 
 #include "common/param_package.h"
@@ -19,7 +20,6 @@
 class QCheckBox;
 class QKeyEvent;
 class QLabel;
-class QPushButton;
 class QSlider;
 class QSpinBox;
 class QString;
@@ -46,6 +46,24 @@ class EmulatedController;
 enum class NpadStyleIndex : u8;
 } // namespace Core::HID
 
+/// A binding of the Map buttons page (Paper: controls-map-buttons): a 32 px field with the mapped
+/// input, muted while unset and accented while it waits for input.
+class InputBindingButton : public QPushButton {
+public:
+    explicit InputBindingButton(QWidget* parent = nullptr);
+
+    void SetWaiting(bool waiting);
+
+    QSize sizeHint() const override;
+    QSize minimumSizeHint() const override;
+
+protected:
+    void paintEvent(QPaintEvent* event) override;
+
+private:
+    bool waiting = false;
+};
+
 class ConfigureInputPlayer : public QWidget {
     Q_OBJECT
 
@@ -58,6 +76,9 @@ public:
 
     /// Save all button configurations to settings file.
     void ApplyConfiguration();
+
+    /// Revert the controllers to their saved configuration, dropping unapplied edits.
+    void RestoreConfiguration();
 
     /// Set the connection state checkbox (used to sync state).
     void ConnectPlayer(bool connected);
@@ -73,6 +94,9 @@ public:
 
     /// Clear all input configuration.
     void ClearAll();
+
+    QString ControllerName() const;
+    QString DeviceName() const;
 
 signals:
     /// Emitted when this controller is (dis)connected by the user.
@@ -90,6 +114,7 @@ signals:
 
 protected:
     void showEvent(QShowEvent* event) override;
+    void resizeEvent(QResizeEvent* event) override;
 
 private:
     QString ButtonToText(const Common::ParamPackage& param);
@@ -122,11 +147,17 @@ private:
     /// Handle key press events.
     void keyPressEvent(QKeyEvent* event) override;
 
+    /// Keeps Tab from moving the focus while an input is being mapped.
+    bool focusNextPrevChild(bool next) override;
+
     /// Handle combobox list refresh
     bool eventFilter(QObject* object, QEvent* event) override;
 
     /// Update UI to reflect current configuration.
     void UpdateUI();
+
+    /// Puts the right column beside the controller, or under the left one when the page is narrow.
+    void ArrangeColumns();
 
     /// Sets the available controllers.
     void SetConnectableControllers();
@@ -139,6 +170,9 @@ private:
 
     /// Update the available input devices.
     void UpdateInputDevices();
+
+    /// Shows why the selected or mapped controller does nothing, when its driver can tell.
+    void UpdateDeviceWarning();
 
     /// Hides and disables controller settings based on the current controller type.
     void UpdateControllerAvailableButtons();
@@ -179,12 +213,19 @@ private:
 
     std::unique_ptr<QTimer> timeout_timer;
     std::unique_ptr<QTimer> poll_timer;
+    std::unique_ptr<QTimer> device_warning_timer;
 
     /// Stores a pair of "Connected Controllers" combobox index and Controller Type enum.
     std::vector<std::pair<int, Core::HID::NpadStyleIndex>> index_controller_type_pairs;
 
     /// This will be the the setting function when an input is awaiting configuration.
     std::optional<std::function<void(const Common::ParamPackage&)>> input_setter;
+
+    /// The binding that waits for input while input_setter is set.
+    InputBindingButton* waiting_button{};
+
+    /// Whether ArrangeColumns stacked the side columns, once it has run.
+    std::optional<bool> narrow_columns;
 
     Core::HID::EmulatedController* emulated_controller;
 

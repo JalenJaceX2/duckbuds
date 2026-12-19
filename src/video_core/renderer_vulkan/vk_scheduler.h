@@ -5,14 +5,17 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <thread>
 #include <utility>
@@ -28,7 +31,10 @@
 #include "common/polyfill_thread.h"
 #include "common/settings.h"
 #include "video_core/gpu_split.h"
+#include "video_core/renderer_vulkan/vk_buffer_arena.h"
 #include "video_core/renderer_vulkan/fragment_barrier_state.h"
+#include "video_core/renderer_vulkan/pass_label.h"
+#include "video_core/renderer_vulkan/frame_pacer.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
@@ -40,6 +46,7 @@ class QueryCacheBase;
 namespace Vulkan {
 
 class CommandPool;
+class ComputePipeline;
 class Device;
 class Framebuffer;
 class GraphicsPipeline;
@@ -48,12 +55,32 @@ class UploadBatch;
 
 struct QueryCacheParams;
 
+/// Whether per-tick UsageTracker reset, O(1) large-range tracking, and leading upload entry
+/// barrier are enabled (EDEN_NX2_OPT_PER_TICK_USAGE, default enabled; set to 0 to disable).
+[[nodiscard]] bool OptPerTickUsage() noexcept;
+
 /// The scheduler abstracts command buffer and fence management with an interface that's able to do
 /// OpenGL-like operations on Vulkan command buffers.
 class Scheduler {
 public:
     explicit Scheduler(const Device& device, StateTracker& state_tracker);
     ~Scheduler();
+
+    /// Every entry point: waits for the draw packet GPURender records, then plays the buffer
+    /// commands this thread queued (BufferArena), so both keep their place before what follows.
+    void JoinRecorders(std::source_location site = std::source_location::current()) const {
+        if (render_recorders) {
+            JoinActiveRecorders(site);
+        }
+    }
+
+    [[nodiscard]] bool RenderRecordersEnabled() const {
+        return render_recorders;
+    }
+
+    [[nodiscard]] bool BufferArenaEnabled() const {
+        return buffer_arena;
+    }
 
     /// Sends the current execution context to the GPU.
     u64 Flush(VkSemaphore signal_semaphore = {}, VkSemaphore wait_semaphore = {},
@@ -68,8 +95,20 @@ public:
     /// once); otherwise it goes with the next one. The back submits deferred work before it
     /// sleeps and when another thread asks (WaitSubmitted). True when the flush was deferred.
     bool DeferFlush();
+    /// Marks a deferred flush pending without querying the wall clock (e.g. to avoid tearing an
+    /// active render pass on async FlushCommands).
+    void MarkFlushPending() noexcept {
+        flush_pending = true;
+    }
     /// Submits deferred work (the split's back, from its idle hook).
     void FlushDeferred();
+    /// Whether the last submit is old enough, the GPU has completed it, and work is waiting
+    /// outside a render pass. Called by the recording thread before starting a draw or dispatch.
+    bool IdleGpuAwaitsWork();
+    /// Monotonic counter incremented on every Flush() or Finish() queue submission.
+    [[nodiscard]] u64 SubmitSerial() const noexcept {
+        return submit_serial;
+    }
     /// Threads other than the split's back: waits until tick is submitted, asking the back to
     /// submit deferred work (logged every 2 s while it waits). False only when the back thread
     /// is not running, so nothing will submit it: the caller then submits it itself.
@@ -83,10 +122,35 @@ public:
     /// safe to touch worker resources.
     void WaitWorker();
 
-    /// Keeps the worker from executing chunks while the lock is held. Take it before submit_mutex.
-    [[nodiscard]] std::unique_lock<std::mutex> PauseWorker() {
-        return std::unique_lock{execution_mutex};
-    }
+    /// Keeps the worker from executing chunks while held. Take it before submit_mutex.
+    class WorkerPauseGuard {
+    public:
+        WorkerPauseGuard() = default;
+        explicit WorkerPauseGuard(Scheduler* scheduler_) noexcept : scheduler{scheduler_} {}
+        ~WorkerPauseGuard() {
+            if (scheduler != nullptr) {
+                scheduler->ResumeWorker();
+            }
+        }
+        WorkerPauseGuard(const WorkerPauseGuard&) = delete;
+        WorkerPauseGuard& operator=(const WorkerPauseGuard&) = delete;
+        WorkerPauseGuard(WorkerPauseGuard&& other) noexcept
+            : scheduler{std::exchange(other.scheduler, nullptr)} {}
+        WorkerPauseGuard& operator=(WorkerPauseGuard&& other) noexcept {
+            if (this != &other) {
+                if (scheduler != nullptr) {
+                    scheduler->ResumeWorker();
+                }
+                scheduler = std::exchange(other.scheduler, nullptr);
+            }
+            return *this;
+        }
+
+    private:
+        Scheduler* scheduler{nullptr};
+    };
+
+    [[nodiscard]] WorkerPauseGuard PauseWorker();
 
     enum class FrameMark : u8 { None, Start, End, Both };
     /// GPU thread, once per present: the frame-end mark this present gets. EDEN_DKB_FRAME_TRACE
@@ -99,6 +163,39 @@ public:
     }
     /// Host GPU busy time of the last sampled frame, nullopt when none was taken in 3 s.
     [[nodiscard]] std::optional<double> GpuBusyMs() const;
+
+    /// GPU time around a temporal upscaler: timestamps at its start and end and at each present.
+    enum class GpuMark : u8 { UpscaleBegin, UpscaleEnd, Present };
+    /// Recording thread: timestamps this point of the frame (cheap; nothing waits on it).
+    void MarkGpu(GpuMark mark);
+    /// GPU ms per frame since the last call, for frames that ran an upscaler: before it (from the
+    /// previous present), the upscaler itself, and after it up to the present. GPU wall time,
+    /// which is the GPU's work when the GPU is the bottleneck.
+    struct GpuSplit {
+        u64 frames{};
+        double pre_ms{};
+        double upscale_ms{};
+        double post_ms{};
+        double upscale_max_ms{};
+    };
+    [[nodiscard]] GpuSplit TakeGpuSplit();
+
+    /// Per-pass GPU timing (pass_timing): one frame every 2 s gets a timestamp where each render
+    /// pass, run of dispatches or upscale starts; a few presents later the "Nx2Pass GPU" line
+    /// names the 8 costliest targets and compute shaders of that frame.
+    /// PassDispatch: recording thread, a native dispatch of this compute shader.
+    void PassDispatch(u64 hash) {
+        if (pass_sampling) [[unlikely]] {
+            PassNoteDispatch(hash);
+        }
+    }
+    /// PassRescale: recording thread, a resolution-scale copy of an image starts (true) or ends.
+    void PassRescale(bool begin) {
+        if (pass_sampling) [[unlikely]] {
+            PassMark({.kind = begin ? PassKind::Rescale : PassKind::Other});
+            pass_framebuffer = nullptr;
+        }
+    }
     void TraceGraphicsPipeline(const std::array<u64, 6>& hashes);
     void TraceComputePipeline(u64 hash);
     /// Worker thread, inside a recorded command: timestamps one draw or dispatch of a sampled
@@ -139,43 +236,121 @@ public:
         std::source_location location = std::source_location::current());
 
     void DeferFragmentBarrier() {
+        JoinRecorders();
         fragment_barrier.Defer(state.renderpass != VK_NULL_HANDLE);
     }
 
     bool HasFragmentBarrier() const {
+        JoinRecorders();
         return fragment_barrier.Pending();
     }
 
+    [[nodiscard]] bool GpuWorkSinceWfi() const noexcept {
+        return record_serial != wfi_serial || uploads_pending;
+    }
+
+    void NoteWfiRecorded() noexcept {
+        wfi_serial = record_serial;
+    }
+
+    void DeferWfi(VkPipelineStageFlags flags, bool with_query_wfi) noexcept {
+        deferred_wfi = true;
+        deferred_wfi_flags |= flags;
+        deferred_query_wfi |= with_query_wfi;
+        DeferFragmentBarrier();
+    }
+
+    [[nodiscard]] bool HasDeferredWfi() const noexcept {
+        return deferred_wfi;
+    }
+
+    [[nodiscard]] bool HasDeferredQueryWfi() const noexcept {
+        return deferred_query_wfi;
+    }
+
+    void ClearDeferredQueryWfi() noexcept {
+        deferred_query_wfi = false;
+    }
+
     void NoteRenderPassStores() {
-        render_pass_has_stores = true;
+        JoinRecorders();
+        if (state.renderpass != VK_NULL_HANDLE) {
+            render_pass_has_stores = true;
+        }
     }
 
     bool RenderPassHasStores() const {
+        JoinRecorders();
         return render_pass_has_stores;
+    }
+
+    /// Transform feedback was begun inside the active render pass, so EndRenderPass needs an XFB barrier.
+    void NoteTransformFeedbackUsed() noexcept {
+        render_pass_used_xfb = true;
+        // XFB writes buffers inside the pass: a WFI must end it (no DEFER_RP_WFI deferral).
+        render_pass_has_stores = true;
     }
 
     /// A dispatch was recorded: the next render pass must see what it wrote.
     void NoteComputeWrites() {
+        JoinRecorders();
         compute_writes_pending = true;
     }
 
     /// Returns true when a render pass is currently active in the scheduler state.
     bool IsRenderPassActive() const {
+        JoinRecorders();
         return state.renderpass != VK_NULL_HANDLE;
+    }
+
+    bool IsBetweenRenderPasses() const {
+        JoinRecorders();
+        return state.renderpass == VK_NULL_HANDLE && deferred_clear.framebuffer == nullptr;
     }
 
     /// Changes whenever a render pass begins or ends.
     u64 RenderPassSerial() const {
+        JoinRecorders();
         return render_pass_serial;
     }
 
     /// The graphics pipeline bound in the current command buffer, if the scheduler knows it.
     const GraphicsPipeline* BoundGraphicsPipeline() const {
+        JoinRecorders();
         return state.graphics_pipeline;
     }
 
     /// Update the pipeline to the current execution context.
     bool UpdateGraphicsPipeline(GraphicsPipeline* pipeline);
+
+    /// Update the compute pipeline to the current execution context.
+    bool UpdateComputePipeline(ComputePipeline* pipeline);
+
+    /// Invalidate the tracked compute pipeline (for internal compute passes that bind their own).
+    void InvalidateComputePipeline() noexcept {
+        state.compute_pipeline = nullptr;
+        state.rescaling_defined = false;
+        state.rescaling_words_defined = false;
+        state.compute_rescaling_words_defined = false;
+    }
+
+    /// Invalidate cached graphics/compute rescaling push constants (e.g. before an unbuilt pipeline).
+    void InvalidateRescalingPushConstants() noexcept {
+        state.rescaling_defined = false;
+        state.rescaling_words_defined = false;
+        state.compute_rescaling_words_defined = false;
+    }
+
+    /// Forget the cached graphics rescaling words (their push-constant bytes were overwritten).
+    void InvalidateRescalingWords() noexcept {
+        state.rescaling_words_defined = false;
+    }
+
+    /// Update the graphics rescaling words push constant. Returns true if it must be pushed.
+    bool UpdateRescalingWords(const std::array<u32, 6>& words, VkShaderStageFlags push_stages);
+
+    /// Update the compute rescaling words push constant. Returns true if it must be pushed.
+    bool UpdateComputeRescalingWords(const std::array<u32, 6>& words);
 
     /// Worker thread only: whether the bound graphics pipeline failed to build, so the draws
     /// recorded after it must be dropped instead of reaching the driver without a pipeline.
@@ -209,42 +384,67 @@ public:
     /// a source depends on a pending copy, or the batch is full. Call outside a render pass.
     void RecordUpload(VkBuffer src, VkBuffer dst, std::span<const VkBufferCopy> copies);
 
-    /// Send work to a separate thread.
+    /// Reordered stream-buffer uploads batched onto current_upload_cmdbuf on the worker thread.
+    void RecordReorderedUpload(VkBuffer src, VkBuffer dst, std::span<const VkBufferCopy> copies,
+                               std::source_location location = std::source_location::current());
+
+    /// Worker thread only: records one leading ALL_COMMANDS -> TRANSFER barrier on
+    /// `current_upload_cmdbuf` before the first buffer upload of a submission, ordering reordered
+    /// uploads after all prior submissions on the graphics queue (cross-tick WAR/WAW).
+    void EnsureUploadEntryBarrier();
+
+    /// Send buffer-upload work to the worker thread, emitting the leading upload entry barrier
+    /// once per submission before the first upload when `OptPerTickUsage()` is enabled.
     template <typename T>
         requires std::is_invocable_v<T, vk::CommandBuffer, vk::CommandBuffer>
-    void RecordWithUploadBuffer(T&& command) {
-        if (VideoCommon::GpuSplit::check_owner) [[unlikely]] {
-            VideoCommon::GpuSplit::CheckOwner("Scheduler::Record");
-        }
-        if (uploads_pending) {
-            // Pending uploads precede every other recorded command, including upload-buffer work.
-            FlushUploads();
-        }
-        ++record_serial;
-        if (chunk->Record(command)) {
-            return;
-        }
-        DispatchWork();
-        (void)chunk->Record(command);
+    void RecordBufferUpload(T&& command,
+                            std::source_location location = std::source_location::current()) {
+        RecordCommand(
+            [this, cmd = std::forward<T>(command)](vk::CommandBuffer cmdbuf) {
+                FlushReorderedUploads();
+                vk::CommandBuffer upload_cmdbuf = EnsureUploadCmdBuf();
+                if (per_tick_usage) {
+                    EnsureUploadEntryBarrier();
+                }
+                cmd(cmdbuf, upload_cmdbuf);
+            },
+            location);
     }
 
+    /// Send work to a separate thread that also records into the submission's upload command buffer.
+    template <typename T>
+        requires std::is_invocable_v<T, vk::CommandBuffer, vk::CommandBuffer>
+    void RecordWithUploadBuffer(T&& command,
+                                std::source_location location = std::source_location::current()) {
+        RecordCommand(
+            [this, cmd = std::forward<T>(command)](vk::CommandBuffer cmdbuf) {
+                FlushReorderedUploads();
+                cmd(cmdbuf, EnsureUploadCmdBuf());
+            },
+            location);
+    }
+
+    /// Send work to a separate thread; `location` labels it in EDEN_DKB_GPU_SITES's gpu_site log.
     template <typename T>
         requires std::is_invocable_v<T, vk::CommandBuffer>
-    void Record(T&& c) {
-        this->RecordWithUploadBuffer(
-            [command = std::move(c)](vk::CommandBuffer cmdbuf, vk::CommandBuffer) {
-                command(cmdbuf);
-            });
+    void Record(T&& c, std::source_location location = std::source_location::current()) {
+        RecordCommand(std::forward<T>(c), location);
     }
 
     /// Whether anything was recorded since the last Flush or Finish, or waits to be: batched
     /// uploads and a deferred clear reach the command buffer only at the next record or submit.
     [[nodiscard]] bool RecordedSinceSubmit() const noexcept {
+        JoinRecorders();
         return record_serial != submitted_serial || uploads_pending ||
                deferred_clear.framebuffer != nullptr;
     }
     /// Counts a flush skipped because nothing was recorded (GPU profile).
     static void CountSkippedFlush();
+    /// Counts buffer copies recorded into the frame's command buffer, by site (GPU profile).
+    static void CountCopy(u64 copies = 1,
+                          std::source_location location = std::source_location::current());
+    /// Counts an upload that waits in the batch until the next recorded command (GPU profile).
+    static void CountBatchedUpload(std::source_location location);
 
     /// Whether the recording thread submitted `tick` within 20 ms.
     [[nodiscard]] bool WaitForSubmission(u64 tick) const {
@@ -263,9 +463,15 @@ public:
         return master_semaphore->CurrentTick();
     }
 
+    /// Returns the last tick the GPU is known to have reached.
+    [[nodiscard]] u64 KnownGpuTick() const noexcept {
+        return master_semaphore->KnownGpuTick();
+    }
+
     /// Changes whenever recorded command buffer state may have been reset (InvalidateState, the
     /// end of a render pass), so a binding recorded at the same epoch is still bound.
     [[nodiscard]] u64 RecordingEpoch() const noexcept {
+        JoinRecorders();
         return recording_epoch;
     }
 
@@ -279,7 +485,10 @@ public:
     /// into the current chunk while that thread does (corrupt command buffers, crashes). They
     /// wait for the recording thread to submit the tick instead, and give up after 20 ms (it may
     /// be waiting for them).
-    void Wait(u64 tick, double target_fps = 0.0, bool may_flush = true) {
+    /// target_fps paces presents in game frames; game_frame_presents is how many presents show the
+    /// current one (see FramePacer).
+    void Wait(u64 tick, double target_fps = 0.0, bool may_flush = true,
+              u32 game_frame_presents = 1) {
         const bool trace = Common::DkbFrameTrace::Enabled() && target_fps > 0.0;
         const auto trace_start = trace ? std::chrono::steady_clock::now()
                                        : std::chrono::steady_clock::time_point{};
@@ -296,16 +505,8 @@ public:
         double trace_slept_ms{};
         if (Settings::values.use_speed_limit.GetValue() && target_fps > 0.0) {
             auto now = std::chrono::steady_clock::now();
-            if (last_target_fps != target_fps) {
-                frame_interval = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(1.0 / target_fps));
-                max_frame_count = static_cast<int>(0.1 * target_fps);
-                last_target_fps = target_fps;
-                frame_counter = 0;
-                start_time = now;
-            }
-            frame_counter++;
-            auto target_time = start_time + frame_interval * frame_counter;
-            if (target_time >= now) {
+            if (const auto paced = frame_pacer.Next(now, target_fps, game_frame_presents)) {
+                const auto target_time = *paced;
                 constexpr auto spin_tail = std::chrono::milliseconds(1);
                 auto sleep_time = target_time - now;
                 if (trace) {
@@ -328,9 +529,6 @@ public:
                 while (std::chrono::steady_clock::now() < target_time) {
                     std::this_thread::yield();
                 }
-            } else if (frame_counter > max_frame_count) {
-                frame_counter = 0;
-                start_time = now;
             }
         }
         if (trace) {
@@ -359,68 +557,105 @@ public:
 
 private:
     std::chrono::steady_clock::time_point last_flush{};
+    std::chrono::steady_clock::time_point next_idle_gpu_check{};
     bool flush_pending{};
-    u64 record_serial{};    ///< Commands recorded
-    u64 submitted_serial{}; ///< record_serial at the last Flush or Finish
-
-    class Command {
-    public:
-        virtual ~Command() = default;
-
-        virtual void Execute(vk::CommandBuffer cmdbuf, vk::CommandBuffer upload_cmdbuf) const = 0;
-
-        Command* GetNext() const {
-            return next;
-        }
-
-        void SetNext(Command* next_) {
-            next = next_;
-        }
-
-    private:
-        Command* next = nullptr;
-    };
+    bool rp_ended_since_clock_check{};
+    u64 submit_serial{};           ///< Queue submissions (Flush / Finish)
+    u64 record_serial{};           ///< Commands recorded
+    u64 submitted_serial{};        ///< record_serial at the last Flush or Finish
+    u64 last_clock_check_serial{}; ///< record_serial at the last steady_clock::now() in DeferFlush
+    u64 wfi_serial{};              ///< record_serial at the last WFI_BARRIER
+    bool deferred_wfi{};
+    bool deferred_query_wfi{};
+    VkPipelineStageFlags deferred_wfi_flags{};
 
     template <typename T>
-    class TypedCommand final : public Command {
-    public:
-        explicit TypedCommand(T&& command_) : command{std::move(command_)} {}
-        ~TypedCommand() override = default;
-
-        TypedCommand(TypedCommand&&) = delete;
-        TypedCommand& operator=(TypedCommand&&) = delete;
-
-        void Execute(vk::CommandBuffer cmdbuf, vk::CommandBuffer upload_cmdbuf) const override {
-
-            command(cmdbuf, upload_cmdbuf);
+        requires std::is_invocable_v<T, vk::CommandBuffer>
+    void RecordCommand(T&& command, std::source_location location) {
+        JoinRecorders();
+        if (VideoCommon::GpuSplit::check_owner) [[unlikely]] {
+            VideoCommon::GpuSplit::CheckOwner("Scheduler::Record");
+            BufferArena::CheckRecord("Scheduler::Record", location);
         }
+        if (uploads_pending) {
+            // Pending uploads precede every other recorded command, including upload-buffer work.
+            FlushUploads(location);
+        }
+        ++record_serial;
+        if (Common::DkbFrameTrace::GpuSitesEnabled()) {
+            RecordSiteMarker(location);
+        }
+        if (chunk->Record(std::forward<T>(command))) {
+            return;
+        }
+        DispatchWork();
+        (void)chunk->Record(std::forward<T>(command));
+    }
 
-    private:
-        T command;
+    struct CommandHeader {
+        void (*exec)(vk::CommandBuffer, void*);
+        u32 stride;
+        u32 payload_offset;
     };
 
     class CommandChunk final {
     public:
-        void ExecuteAll(vk::CommandBuffer cmdbuf, vk::CommandBuffer upload_cmdbuf);
+        static constexpr size_t Capacity = 0x10000;
+
+        void ExecuteAll(vk::CommandBuffer cmdbuf);
 
         template <typename T>
-        bool Record(T& command) {
-            using FuncType = TypedCommand<T>;
-            static_assert(sizeof(FuncType) < sizeof(data), "Lambda is too large");
+        bool Record(T&& command) {
+            using FuncType = std::decay_t<T>;
+            static_assert(sizeof(FuncType) + sizeof(CommandHeader) + alignof(FuncType) <= Capacity,
+                          "Lambda is too large");
 
-            command_offset = Common::AlignUp(command_offset, alignof(FuncType));
-            if (command_offset > sizeof(data) - sizeof(FuncType)) {
+            const size_t header_offset = command_offset;
+            const size_t payload_offset =
+                Common::AlignUp(header_offset + sizeof(CommandHeader), alignof(FuncType));
+            const size_t next_offset =
+                Common::AlignUp(payload_offset + sizeof(FuncType), alignof(CommandHeader));
+            if (next_offset > sizeof(data)) {
                 return false;
             }
-            Command* const current_last = last;
-            last = new (data.data() + command_offset) FuncType(std::move(command));
+            new (data.data() + header_offset) CommandHeader{
+                .exec = &ExecCommand<FuncType>,
+                .stride = static_cast<u32>(next_offset - header_offset),
+                .payload_offset = static_cast<u32>(payload_offset - header_offset),
+            };
+            new (data.data() + payload_offset) FuncType(std::forward<T>(command));
+            command_offset = next_offset;
+            return true;
+        }
 
-            if (current_last) {
-                current_last->SetNext(last);
-            } else {
-                first = last;
+        template <typename HeaderType>
+        bool RecordInline(void (*exec)(vk::CommandBuffer, void*), const HeaderType& header_val,
+                          const void* bytes1, size_t size1,
+                          const void* bytes2 = nullptr, size_t size2 = 0) {
+            static_assert(std::is_trivially_copyable_v<HeaderType>);
+            const size_t header_offset = command_offset;
+            const size_t payload_offset = Common::AlignUp(
+                header_offset + sizeof(CommandHeader), std::max<size_t>(alignof(HeaderType), 8));
+            const size_t data1_offset = Common::AlignUp(payload_offset + sizeof(HeaderType), 8);
+            const size_t data2_offset = Common::AlignUp(data1_offset + size1, 8);
+            const size_t next_offset =
+                Common::AlignUp(data2_offset + size2, alignof(CommandHeader));
+            if (next_offset > sizeof(data)) {
+                return false;
             }
-            command_offset += sizeof(FuncType);
+            new (data.data() + header_offset) CommandHeader{
+                .exec = exec,
+                .stride = static_cast<u32>(next_offset - header_offset),
+                .payload_offset = static_cast<u32>(payload_offset - header_offset),
+            };
+            std::memcpy(data.data() + payload_offset, &header_val, sizeof(HeaderType));
+            if (size1 != 0) {
+                std::memcpy(data.data() + data1_offset, bytes1, size1);
+            }
+            if (size2 != 0) {
+                std::memcpy(data.data() + data2_offset, bytes2, size2);
+            }
+            command_offset = next_offset;
             return true;
         }
 
@@ -437,12 +672,18 @@ private:
         }
 
     private:
-        Command* first = nullptr;
-        Command* last = nullptr;
+        template <typename T>
+        static void ExecCommand(vk::CommandBuffer cmdbuf, void* payload) {
+            T* const cmd = static_cast<T*>(payload);
+            (*cmd)(cmdbuf);
+            if constexpr (!std::is_trivially_destructible_v<T>) {
+                cmd->~T();
+            }
+        }
 
         size_t command_offset = 0;
         bool submit = false;
-        alignas(std::max_align_t) std::array<u8, 0x8000> data{};
+        alignas(std::max_align_t) std::array<u8, Capacity> data{};
     };
 
     struct State {
@@ -450,6 +691,12 @@ private:
         VkFramebuffer framebuffer{};
         VkExtent2D render_area = {0, 0};
         GraphicsPipeline* graphics_pipeline = nullptr;
+        ComputePipeline* compute_pipeline = nullptr;
+        std::array<u32, 6> rescaling_words{};
+        VkShaderStageFlags rescaling_push_stages{};
+        bool rescaling_words_defined = false;
+        std::array<u32, 6> compute_rescaling_words{};
+        bool compute_rescaling_words_defined = false;
         bool is_rescaling = false;
         bool rescaling_defined = false;
         bool mesh_layout = false;
@@ -476,10 +723,30 @@ private:
     void WorkerThread(std::stop_token stop_token);
 
     void AllocateWorkerCommandBuffer();
+    vk::CommandBuffer EnsureUploadCmdBuf();
 
     void TraceGpuSubmission();
     void ReportWorkTimes();
+    /// EDEN_DKB_GPU_SITES: before each recorded command, a marker that timestamps it in
+    /// sampled submissions, so the frame's GPU time can be split by the code that recorded it.
+    void RecordSiteMarker(std::source_location location);
+    /// Worker thread, run by a marker: writes its timestamp while a sampled submission records.
+    void TraceSite(vk::CommandBuffer cmdbuf, const char* file, u32 line);
+    /// Logs the sampled frame's GPU time by recording site (the 25 most expensive), given each
+    /// submission's begin and end timestamps.
+    void ReportSiteTimes(const std::vector<u64>& submission_begin,
+                         const std::vector<u64>& submission_end);
     void TraceShader(u64 hash, u32 stage);
+    void TracePassShaders(u64 hash, u32 stage, u64 fragment_hash);
+    /// Worker thread, just before a render pass of a sampled submission ends: timestamps it and
+    /// keeps what was recorded since the previous pass ended.
+    void TracePassEnd(vk::CommandBuffer cmdbuf, VkExtent2D extent);
+    /// Logs the sampled frame's GPU time by render pass (the 16 most expensive). Each pass is
+    /// timed from the end of the one before it, so compute and copies between them count with it.
+    /// MoltenVK samples timestamps only at Metal encoder boundaries, so this is the finest split
+    /// it gives.
+    void ReportPassTimes(const std::vector<u64>& submission_begin,
+                         const std::vector<u64>& submission_end);
 
     u64 SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore);
 
@@ -490,13 +757,23 @@ private:
     void EndRenderPass();
 
     void AcquireNewChunk();
+    void ResumeWorker();
+    void PushWorkRing(std::unique_ptr<CommandChunk> item);
+    [[nodiscard]] std::unique_ptr<CommandChunk> PopWorkRing();
+    void AppendReorderedUpload(VkBuffer src, VkBuffer dst, std::span<const VkBufferCopy> copies);
+    void FlushReorderedUploads();
+
+    static void JoinActiveRecorders(std::source_location site);
 
     const Device& device;
     StateTracker& state_tracker;
+    const bool render_recorders;
+    const bool buffer_arena;
 
     std::unique_ptr<MasterSemaphore> master_semaphore;
     FragmentBarrierState fragment_barrier;
     bool render_pass_has_stores{};
+    bool render_pass_used_xfb{};
     bool compute_writes_pending{};
     bool graphics_pipeline_missing{};
     u64 render_pass_serial{};
@@ -505,7 +782,8 @@ private:
     std::unique_ptr<UploadBatch> upload_batch;
     bool uploads_pending{};
     /// Records pending uploads before another command, worker handoff, or submission tick.
-    void FlushUploads();
+    /// Records the batched uploads. `location` is the command that needs them first.
+    void FlushUploads(std::source_location location = std::source_location::current());
 
     vk::QueryPool trace_query_pool;
     static constexpr u32 TraceMaxSubmissions = 512;
@@ -533,6 +811,38 @@ private:
     vk::QueryPool trace_work_pool;
     std::vector<WorkTrace> trace_work_items;
     u32 trace_work_count{};
+    static constexpr u32 TraceMaxSites = 32768;
+    struct SiteTrace {
+        const char* file{};
+        u32 line{};
+        u32 submission{};
+    };
+    vk::QueryPool trace_site_pool;
+    std::vector<SiteTrace> trace_site_items;
+    u32 trace_site_count{};
+    /// A Metal counter sample buffer holds at most 4096 timestamps; MoltenVK emulates larger
+    /// pools with timestamps that do not measure the GPU.
+    static constexpr u32 TraceMaxPasses = 4096;
+    struct PassTrace {
+        struct Shaders {
+            u64 hash{};
+            u64 fragment_hash{};
+            u32 stage{};
+        };
+        u32 submission{};
+        u32 draws{};
+        u32 dispatches{};
+        VkExtent2D extent{};
+        u32 num_shaders{};
+        u32 untracked_uses{};
+        std::array<Shaders, 4> shaders{};
+    };
+    vk::QueryPool trace_pass_pool;
+    std::vector<PassTrace> trace_pass_items;
+    /// What each sampled submission recorded after its last render pass ended.
+    std::vector<PassTrace> trace_pass_tails;
+    PassTrace trace_pass;
+    u32 trace_pass_count{};
     Common::DkbFrameTrace::RateLimit trace_gpu_rate;
     u64 trace_gpu_tick{};
     u64 trace_frame_end{};
@@ -557,10 +867,63 @@ private:
     mutable std::mutex gpu_busy_mutex;
     std::optional<GpuBusySample> gpu_busy;
 
+    // MarkGpu: 8 frames of 3 timestamps, read 4 presents later (worker thread only).
+    static constexpr u32 SplitFrames = 8;
+    vk::QueryPool split_query_pool;
+    u64 split_frame{};
+    std::array<u64, SplitFrames> split_slot_frame{};
+    std::array<u8, SplitFrames> split_slot_marks{};
+    void ReadGpuSplit(u64 frame);
+    std::mutex split_mutex;
+    GpuSplit split_totals;
+
+    // Per-pass timing (recording thread only; the query results are read there too).
+    /// Submit: from the end of one command buffer to the start of the next (the GPU idle, waiting
+    /// for work, plus the next submission's staging uploads).
+    enum class PassKind : u8 { Pass, Compute, Upscaler, Rescale, Submit, Other };
+    struct PassSegment {
+        PassLabel label{};
+        u64 shader{};
+        u32 work{}; ///< draws, or dispatches
+        PassKind kind{PassKind::Other};
+        /// Other: the call that asked for work outside a render pass (a copy, blit or clear).
+        const char* file{};
+        u32 line{};
+    };
+    static constexpr u32 PassMaxMarks = 4096;
+    vk::QueryPool pass_query_pool;
+    std::vector<PassSegment> pass_segments;
+    u32 pass_count{};
+    bool pass_sampling{};
+    bool pass_pending{};
+    u32 pass_wait_presents{};
+    u64 pass_samples{};
+    const Framebuffer* pass_framebuffer{};
+    std::chrono::steady_clock::time_point pass_last_sample{};
+    void PassMark(const PassSegment& segment);
+    void PassNoteDraw(const Framebuffer* framebuffer);
+    void PassNoteDispatch(u64 hash);
+    void PassPresent();
+    void ReadPassSample();
+
+    /// Under submit_mutex: how long a submission waited for it (Present holds it across
+    /// vkQueuePresentKHR, so a blocked present delays the next submission). Logged every 10 s.
+    void NoteSubmitLockWait(std::chrono::steady_clock::duration waited);
+    struct SubmitLockStats {
+        std::chrono::steady_clock::time_point window{};
+        u64 submits{};
+        u64 waited{};
+        double wait_ms{};
+        double max_ms{};
+    } submit_lock_stats;
+
     VideoCommon::QueryCacheBase<QueryCacheParams>* query_cache = nullptr;
 
     vk::CommandBuffer current_cmdbuf;
     vk::CommandBuffer current_upload_cmdbuf;
+    bool upload_cmdbuf_used{};
+    bool upload_entry_barrier_recorded{};
+    bool per_tick_usage{};
 
     DeferredClear deferred_clear;
 
@@ -570,24 +933,33 @@ private:
     State state;
     u64 recording_epoch = 0;
 
-    u32 num_renderpass_images = 0;
-    std::array<VkImage, 9> renderpass_images{};
-    std::array<VkImageSubresourceRange, 9> renderpass_image_ranges{};
+    u8 renderpass_aspect_mask = 0;
 
-    std::queue<std::unique_ptr<CommandChunk>> work_queue;
+    // Worker-thread-only coalescing buffer for consecutive reordered stream uploads.
+    VkBuffer pending_reordered_src{VK_NULL_HANDLE};
+    VkBuffer pending_reordered_dst{VK_NULL_HANDLE};
+    std::vector<VkBufferCopy> pending_reordered_copies;
+
+    // GPUBack-local 4-chunk reserve (acquired without mutex).
+    std::array<std::unique_ptr<CommandChunk>, 4> back_reserve{};
+    size_t back_reserve_count{};
+
+    // Fixed-capacity power-of-2 circular ring (guarded by queue_mutex).
+    std::vector<std::unique_ptr<CommandChunk>> work_ring;
+    size_t work_ring_head{};
+    size_t work_ring_count{};
     std::vector<std::unique_ptr<CommandChunk>> chunk_reserve;
-    std::mutex execution_mutex;
-    std::mutex reserve_mutex;
     std::mutex queue_mutex;
-    std::condition_variable_any event_cv;
-    bool worker_waiting{}; ///< The worker is waiting for work (guarded by queue_mutex)
+    std::condition_variable event_cv;
+    bool worker_waiting{};        ///< The worker is waiting for work (guarded by queue_mutex)
+    bool worker_executing{};      ///< The worker is executing a batch (guarded by queue_mutex)
+    u32 worker_pause_count{};     ///< Active PauseWorker guards (guarded by queue_mutex)
+    u32 worker_pause_waiters{};   ///< Threads waiting inside PauseWorker (guarded by queue_mutex)
+    bool worker_stop_requested{}; ///< Stop requested on worker_thread (guarded by queue_mutex)
+    u32 worker_waiters{};         ///< Threads waiting in WaitWorker (guarded by queue_mutex)
     std::jthread worker_thread;
 
-    std::chrono::steady_clock::duration frame_interval{};
-    std::chrono::steady_clock::time_point start_time{};
-    double last_target_fps{};
-    u64 max_frame_count{};
-    u64 frame_counter{};
+    FramePacer frame_pacer;
 };
 
 } // namespace Vulkan

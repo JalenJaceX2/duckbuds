@@ -7,10 +7,12 @@
 
 #include <chrono>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
 
+#include "video_core/vulkan_common/streamline_build.h"
 #include "video_core/texture_cache/texture_cache_base.h"
 
 #include "shader_recompiler/shader_info.h"
@@ -21,7 +23,11 @@
 #include "video_core/renderer_vulkan/vk_streamline_dlss.h"
 #endif
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
+#include "video_core/renderer_vulkan/pass_label.h"
+#include "video_core/renderer_vulkan/present/frame_gen_game_inputs.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
+#include "video_core/render_trace.h"
+#include "video_core/texture_cache/depth_image_reuse.h"
 #include "video_core/texture_cache/image_view_base.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
@@ -74,6 +80,24 @@ struct ByteAddressedRange {
     return VkExtent2D{width / 2, height};
 }
 
+struct SamplerBinding {
+    struct Compatibility {
+        bool mag_linear : 1;
+        bool min_linear : 1;
+        bool mipmap_linear : 1;
+        bool anisotropy : 1;
+        bool compare : 1;
+        bool minmax : 1;
+        bool clamp_to_border : 1;
+        bool custom_border : 1;
+
+        bool operator==(const Compatibility&) const noexcept = default;
+    };
+
+    VkSampler handle{};
+    Compatibility compatibility{};
+};
+
 class TextureCacheRuntime {
 public:
     explicit TextureCacheRuntime(const Device& device_, Scheduler& scheduler_,
@@ -94,6 +118,11 @@ public:
 
     void TickFrame();
 
+    bool DepthImageReuseEnabled() const;
+    bool PrepareDepthImageRetirement(bool under_pressure);
+    void RetireDepthImage(Image& image);
+    vk::Image AcquireDepthImage(const VideoCommon::ImageInfo& info);
+
     void FlushDeferredClear();
 
     u64 GetDeviceLocalMemory() const;
@@ -107,9 +136,15 @@ public:
 
     u64 GetDeviceMemoryBudget() const;
 
+    u64 GetDeviceHeapMemoryBudget() const;
+
     u64 GetDeviceMemorySlack() const;
 
     bool CanReportMemoryUsage() const;
+
+    /// The largest width and height a scaled image may take: the device's 2D image and
+    /// framebuffer limits (16384 on AMD).
+    u32 GetMaxScaledExtent() const noexcept;
 
     /// Images that did not fit the device memory budget so far (see MemoryAllocator).
     u32 MemoryPressureEvents() const noexcept {
@@ -118,6 +153,11 @@ public:
 
     u32 FailedImages() const noexcept {
         return memory_allocator.FailedImages();
+    }
+
+    /// Device-local bytes placed in host memory since the last call (see MemoryAllocator).
+    u64 TakeSpilledBytes() const noexcept {
+        return memory_allocator.TakeSpilledBytes();
     }
 
     void LogMemoryStatistics() const;
@@ -155,8 +195,8 @@ public:
 
     /// Records a health check of a game's DLSS network output against its input (both sampled in
     /// the GENERAL layout) and returns an earlier check's result once the GPU has finished it.
-    [[nodiscard]] std::optional<VideoCore::GameDlssProbe> ProbeGameDlssOutput(ImageView& input,
-                                                                              ImageView& output);
+    [[nodiscard]] std::optional<VideoCore::GameDlssProbe> ProbeGameDlssOutput(
+        ImageView& input, ImageView& output, std::optional<std::array<u32, 2>> input_region);
 
     void CopyImage(Image& dst, Image& src, std::span<const VideoCommon::ImageCopy> copies);
 
@@ -195,6 +235,19 @@ public:
     void InsertUploadMemoryBarrier() {}
 
     void TransitionImageLayout(Image& image);
+
+    void SetVolumeClearFlusher(void (*callback)(void*), void* user,
+                               const bool* active_flag) noexcept {
+        volume_clear_flush_fn = callback;
+        volume_clear_flush_user = user;
+        volume_clear_active_flag = active_flag;
+    }
+
+    void FlushPendingVolumeClearIfActive() const {
+        if (volume_clear_active_flag != nullptr && *volume_clear_active_flag) [[unlikely]] {
+            volume_clear_flush_fn(volume_clear_flush_user);
+        }
+    }
 
     bool HasBrokenTextureViewFormats() const noexcept {
         // No known Vulkan driver has broken image views
@@ -236,6 +289,8 @@ public:
 
     void BarrierFeedbackLoop();
 
+    VkImageView ResolveColorFeedback(const ImageView& sampled, const ImageView& attachment);
+
     bool IsFormatDitherable(VideoCore::Surface::PixelFormat format);
     bool IsFormatScalable(VideoCore::Surface::PixelFormat format);
 
@@ -249,14 +304,20 @@ public:
     RenderPassCache& render_pass_cache;
     DescriptorPool& descriptor_pool;
     ComputePassDescriptorQueue& compute_pass_descriptor_queue;
+    void (*volume_clear_flush_fn)(void*) = nullptr;
+    void* volume_clear_flush_user = nullptr;
+    const bool* volume_clear_active_flag = nullptr;
 
     /// FSR 3.1 in place of a DLSS evaluation (TemporalUpscale), created on first use.
     bool UpscaleWithFsr3(Framebuffer* dst_framebuffer, ImageView& input_color,
                          ImageView& motion_vectors, ImageView& depth,
                          std::array<u32, 2> render_size, std::array<f32, 2> jitter,
-                         std::array<f32, 2> motion_scale);
+                         std::array<f32, 2> motion_scale, std::array<u32, 2> max_render_size);
     std::unique_ptr<Fsr3Upscaler> fsr3_upscaler;
     bool fsr3_unsupported{};
+    /// The backend that last drew a DLSS replacement and why, so each change is logged once.
+    std::string_view last_upscale_backend;
+    std::string_view last_upscale_reason;
 
     /// The LOD bias Ocarina's FSR adds to mipmapped samplers this session (0 for other games or
     /// upscalers), resolved on first use.
@@ -264,22 +325,42 @@ public:
     std::optional<f32> ocarina_fsr_lod_bias;
     /// Set when the Ocarina upscaler fails during the session: samplers drop the bias again.
     bool ocarina_fsr_failed{};
+    SamplerBinding fallback_sampler{};
     /// The game DLSS network's health check (ProbeGameDlssOutput), created on first use.
     std::unique_ptr<DlssNetworkProbe> dlss_network_probe;
     std::optional<std::chrono::steady_clock::time_point> fsr3_last_evaluation;
+    /// Smoothed time between upscales: a gap of 4 of these (at least 250 ms) resets the history.
+    f32 upscale_interval_ms = 1000.0f / 30.0f;
+    /// The Duskbloods' motion vectors and depth, kept for frame generation (FrameGenGameInputs).
+    FrameGenGameInputs frame_gen_inputs;
+    /// Observed depth polarity from the draw that wrote the velocity/depth targets (nullopt: use
+    /// the depth format heuristic). Set by RasterizerVulkan::AccelerateTemporalUpscale.
+    std::optional<bool> frame_gen_depth_reversed;
+    void SetFrameGenDepthReversed(std::optional<bool> reversed) noexcept {
+        frame_gen_depth_reversed = reversed;
+    }
+    /// Copies an evaluation's motion vectors and depth (render_size of them) into
+    /// frame_gen_inputs.
+    void CaptureFrameGenInputs(ImageView& motion_vectors, ImageView& depth,
+                               std::array<u32, 2> render_size, std::array<f32, 2> motion_scale,
+                               std::array<u32, 2> max_render_size, bool reset);
 
-    /// Draws an upscaler's RGBA16F output into the DLSS output and returns it to GENERAL.
+    /// Draws an upscaler's RGBA16F output (source_size of it) over the DLSS output and returns it
+    /// to GENERAL.
+    /// A smaller output (DLAA's render-sized one) is stretched.
     void DrawUpscaledOutput(Framebuffer* dst_framebuffer, VkImageView view, VkImage image,
-                            VkSampler sampler);
+                            VkSampler sampler, VkExtent2D source_size);
 #ifdef EGLANTINE_STREAMLINE
     /// NVIDIA's DLSS (through NVIDIA Streamline) in place of the game's,
     /// before FSR 3.1, when the setting is on. Returns false to fall back to FSR 3.1.
     bool UpscaleWithDlss(Framebuffer* dst_framebuffer, ImageView& input_color,
                          ImageView& motion_vectors, ImageView& depth,
                          std::array<u32, 2> render_size, std::array<f32, 2> jitter,
-                         std::array<f32, 2> motion_scale, bool reset);
+                         std::array<f32, 2> motion_scale, bool reset,
+                         std::array<u32, 2> max_render_size);
     std::unique_ptr<StreamlineDlssUpscaler> dlss_upscaler;
     bool dlss_unsupported{};
+    bool temporal_dlss{}; ///< The last TemporalUpscale was meant for DLSS
 #endif
 
     /// TemporalUpscale's history: its previous result (images[current]) and the image the next
@@ -353,6 +434,19 @@ public:
         vk::Buffer bridge;
     };
     std::deque<PendingByteAddressedShadow> pending_byte_addressed_shadows;
+
+    struct ColorFeedbackSnapshot {
+        vk::Image image;
+        vk::ImageView view;
+        VideoCommon::Extent3D size;
+        VkComponentMapping swizzle;
+        u64 tick{};
+        u32 unused_frames{};
+        bool used_this_frame{};
+    };
+    std::vector<ColorFeedbackSnapshot> color_feedback_snapshots;
+    std::optional<VideoCommon::DepthImageReusePool<vk::Image>> depth_image_pool;
+    u64 depth_image_pool_frames{};
 };
 
 class Framebuffer {
@@ -419,8 +513,19 @@ public:
         return image_ranges;
     }
 
+    /// The attachment this framebuffer packs for a guest color slot, or nullopt when the slot has
+    /// no attachment: an unbound target, or one whose view creation failed.
+    [[nodiscard]] std::optional<u32> ColorAttachment(size_t index) const noexcept {
+        if (index >= rt_map.size() || rt_map[index] >= num_images) {
+            return std::nullopt;
+        }
+        return static_cast<u32>(rt_map[index]);
+    }
+
     [[nodiscard]] bool HasAspectColorBit(size_t index) const noexcept {
-        return (image_ranges.at(rt_map[index]).aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) != 0;
+        const std::optional<u32> attachment = ColorAttachment(index);
+        return attachment.has_value() &&
+               (image_ranges[*attachment].aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) != 0;
     }
 
     [[nodiscard]] bool HasAspectDepthBit() const noexcept {
@@ -435,6 +540,16 @@ public:
         return is_rescaled;
     }
 
+    /// Its targets, for the per-pass GPU timing.
+    [[nodiscard]] const PassLabel& Label() const noexcept {
+        return pass_label;
+    }
+
+    /// A bound target whose view creation failed was left out, so the render pass no longer
+    /// matches what pipelines were built for.
+    [[nodiscard]] bool MissesAttachment() const noexcept {
+        return misses_attachment;
+    }
     [[nodiscard]] bool DiscardsMsaaColor() const noexcept {
         return discard_msaa_color;
     }
@@ -449,6 +564,7 @@ public:
 
 private:
     static constexpr size_t NUM_MEMOIZED_RENDER_PASS_VARIANTS = 8;
+    static constexpr size_t NO_ATTACHMENT = std::numeric_limits<size_t>::max();
 
     vk::Framebuffer framebuffer;
     VkRenderPass renderpass{};
@@ -463,6 +579,7 @@ private:
     bool has_depth{};
     bool has_stencil{};
     bool is_rescaled{};
+    bool misses_attachment{};
     std::array<VkImage, 9> resolve_shadow_images{};
     u32 num_resolve_shadows = 0;
     TextureCacheRuntime* runtime_ptr{nullptr};
@@ -470,6 +587,7 @@ private:
     RenderPassCache* render_pass_cache{nullptr};
     bool discard_msaa_color{};
     bool discard_msaa_depth_stencil{};
+    PassLabel pass_label{};
     mutable std::array<u32, NUM_MEMOIZED_RENDER_PASS_VARIANTS> variant_keys{};
     mutable std::array<VkRenderPass, NUM_MEMOIZED_RENDER_PASS_VARIANTS> variant_render_passes{};
     mutable u32 num_memoized_variants{};
@@ -489,7 +607,14 @@ public:
     Image(Image&&) = default;
     Image& operator=(Image&&) = default;
 
+    void RecycleDepthImage(VideoCommon::DepthImageReusePool<vk::Image>& pool);
+
     u32 HostMipLevels() const noexcept;
+
+    /// The format a copy out of the host image yields: the guest format, or what a converted one
+    /// (ASTC re-compressed to BC1/BC3 or decoded to RGBA8, BCn decoded without host support) is
+    /// kept as.
+    [[nodiscard]] VideoCore::Surface::PixelFormat HostFormat() const;
 
     /// No memory was left to make it: the texture cache drops it instead of using it.
     [[nodiscard]] bool OutOfMemory() const noexcept {
@@ -771,6 +896,24 @@ public:
         return has_identity_swizzle;
     }
 
+    static constexpr u8 SAMPLER_FLAG_NO_ANISOTROPY = 1u << 0;
+    static constexpr u8 SAMPLER_FLAG_INTEGER_FORMAT = 1u << 1;
+    static constexpr u8 SAMPLER_FLAG_NO_MINMAX = 1u << 2;
+    static constexpr u8 SAMPLER_FLAG_REQUIRES_BORDER_FORMAT = 1u << 3;
+    static constexpr u8 SAMPLER_FLAG_SRGB_FORMAT = 1u << 4;
+    static constexpr u8 SAMPLER_FLAG_NON_IDENTITY_SWIZZLE = 1u << 5;
+    /// Always set on every ImageView so Sampler::variant_mask bit 6 triggers the slow path
+    /// whenever added_lod_bias != 0.0f (or when the default variant had to fall back).
+    static constexpr u8 SAMPLER_FLAG_DYNAMIC_LOD_BIAS = 1u << 6;
+
+    [[nodiscard]] u8 SamplerFlags() const noexcept {
+        return sampler_flags;
+    }
+
+    [[nodiscard]] u32 PackedSwizzleBits() const noexcept {
+        return packed_swizzle_bits;
+    }
+
     [[nodiscard]] GPUVAddr GpuAddr() const noexcept {
         return gpu_addr;
     }
@@ -785,19 +928,26 @@ private:
                    static_cast<size_t>(Shader::ImageFormat::R32G32B32A32_UINT) + 1> formats;
     };
 
+    void ComputeSamplerFlags() noexcept;
+
     [[nodiscard]] vk::ImageView MakeView(VkFormat vk_format, VkImageAspectFlags aspect_mask,
                                          std::optional<Shader::TextureType> texture_type = std::nullopt);
 
     const Device* device = nullptr;
     const SlotVector<Image>* slot_images = nullptr;
 
+    struct NullImages {
+        vk::Image one_dimensional;
+        vk::Image two_dimensional;
+    };
+    std::unique_ptr<NullImages> null_images;
     std::array<vk::ImageView, Shader::NUM_TEXTURE_TYPES> image_views;
     std::optional<StorageViews> storage_views;
     vk::ImageView typeless_storage_view;
     vk::ImageView depth_view;
     vk::ImageView stencil_view;
     vk::ImageView color_view;
-    vk::Image null_image;
+    std::optional<VideoCommon::SubresourceRange> compact_view_range;
     VkImage image_handle = VK_NULL_HANDLE;
     VkImageView render_target = VK_NULL_HANDLE;
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
@@ -809,6 +959,8 @@ private:
     bool requires_border_color_format = false;
     bool supports_minmax_filter = false;
     bool has_identity_swizzle = true;
+    u8 sampler_flags = SAMPLER_FLAG_DYNAMIC_LOD_BIAS;
+    u32 packed_swizzle_bits = 0;
 };
 
 class ImageAlloc : public VideoCommon::ImageAllocBase {};
@@ -825,6 +977,7 @@ public:
     CustomBorderColorBudget& operator=(CustomBorderColorBudget&& rhs) noexcept;
 
     bool TryAcquire(const Device& device, size_t count);
+    void Release(size_t count) noexcept;
 
 private:
     void Release() noexcept;
@@ -836,12 +989,18 @@ private:
 class Sampler {
 public:
     explicit Sampler(TextureCacheRuntime&, const Tegra::Texture::TSCEntry&);
+    ~Sampler();
+
+    Sampler(const Sampler&) = delete;
+    Sampler& operator=(const Sampler&) = delete;
+    Sampler(Sampler&&) noexcept = default;
+    Sampler& operator=(Sampler&&) noexcept = default;
 
     [[nodiscard]] VkSampler Handle() const noexcept {
-        return *variants.front().sampler;
+        return default_handle;
     }
 
-    [[nodiscard]] VkSampler HandleFor(const ImageView& image_view, bool is_depth);
+    [[nodiscard]] inline VkSampler HandleFor(const ImageView& image_view, bool is_depth);
 
     /// The guest descriptor and the host state built from it, for EDEN_NX2_FRAME_DUMP_SAMPLED.
     [[nodiscard]] const Tegra::Texture::TSCEntry& Descriptor() const noexcept {
@@ -854,35 +1013,88 @@ public:
 
 private:
     struct VariantKey {
-        bool reduce_anisotropy;
-        bool force_nearest;
-        bool drop_reduction;
-        bool drop_custom_border;
-        bool srgb_border;
-        bool drop_compare;
-        bool drop_lod_bias; ///< the image was written by the GPU: no Ocarina FSR LOD bias
-        std::array<VkComponentSwizzle, 4> swizzle;
+        // Packed into 19 bits: 7 flag bits [0..6] + 4x3-bit VkComponentSwizzle [7..18].
+        // Bits [0..4] match ImageView::SAMPLER_FLAG_* 1:1.
+        static constexpr u32 REDUCE_ANISOTROPY_BIT = 1u << 0;
+        static constexpr u32 FORCE_NEAREST_BIT = 1u << 1;
+        static constexpr u32 DROP_REDUCTION_BIT = 1u << 2;
+        static constexpr u32 DROP_CUSTOM_BORDER_BIT = 1u << 3;
+        static constexpr u32 SRGB_BORDER_BIT = 1u << 4;
+        static constexpr u32 DROP_COMPARE_BIT = 1u << 5;
+        static constexpr u32 DROP_LOD_BIAS_BIT = 1u << 6;
+        static constexpr u32 SWIZZLE_SHIFT = 7;
+        static constexpr u32 SWIZZLE_MASK = 0xFFFu << SWIZZLE_SHIFT;
+
+        static_assert(VK_COMPONENT_SWIZZLE_IDENTITY == 0);
+        static_assert(VK_COMPONENT_SWIZZLE_A <= 7);
+
+        u32 bits{};
 
         bool operator==(const VariantKey&) const noexcept = default;
 
+        [[nodiscard]] bool ReduceAnisotropy() const noexcept {
+            return (bits & REDUCE_ANISOTROPY_BIT) != 0;
+        }
+        [[nodiscard]] bool ForceNearest() const noexcept {
+            return (bits & FORCE_NEAREST_BIT) != 0;
+        }
+        [[nodiscard]] bool DropReduction() const noexcept {
+            return (bits & DROP_REDUCTION_BIT) != 0;
+        }
+        [[nodiscard]] bool DropCustomBorder() const noexcept {
+            return (bits & DROP_CUSTOM_BORDER_BIT) != 0;
+        }
+        [[nodiscard]] bool SrgbBorder() const noexcept {
+            return (bits & SRGB_BORDER_BIT) != 0;
+        }
+        [[nodiscard]] bool DropCompare() const noexcept {
+            return (bits & DROP_COMPARE_BIT) != 0;
+        }
+        [[nodiscard]] bool DropLodBias() const noexcept {
+            return (bits & DROP_LOD_BIAS_BIT) != 0;
+        }
         [[nodiscard]] bool HasSwizzle() const noexcept {
-            return swizzle != std::array<VkComponentSwizzle, 4>{};
+            return (bits & SWIZZLE_MASK) != 0;
+        }
+        [[nodiscard]] u32 SwizzleBits() const noexcept {
+            return bits & SWIZZLE_MASK;
+        }
+        [[nodiscard]] VkComponentSwizzle Swizzle(size_t index) const noexcept {
+            return static_cast<VkComponentSwizzle>((bits >> (SWIZZLE_SHIFT + index * 3)) & 7u);
+        }
+        void SetSwizzle(VkComponentSwizzle r, VkComponentSwizzle g, VkComponentSwizzle b,
+                        VkComponentSwizzle a) noexcept {
+            bits = (bits & ~SWIZZLE_MASK) |
+                   ((static_cast<u32>(r) & 7u) << (SWIZZLE_SHIFT + 0)) |
+                   ((static_cast<u32>(g) & 7u) << (SWIZZLE_SHIFT + 3)) |
+                   ((static_cast<u32>(b) & 7u) << (SWIZZLE_SHIFT + 6)) |
+                   ((static_cast<u32>(a) & 7u) << (SWIZZLE_SHIFT + 9));
+        }
+        void ClearSwizzle() noexcept {
+            bits &= ~SWIZZLE_MASK;
         }
     };
 
     struct Variant {
         VariantKey key;
         vk::Sampler sampler;
+        SamplerBinding binding;
     };
 
     static constexpr size_t MAX_VARIANTS = 32;
 
+    [[nodiscard]] VkSampler HandleForSlow(const ImageView& image_view, bool is_depth);
     [[nodiscard]] VariantKey MakeKey(const ImageView& image_view, bool is_depth) const noexcept;
     [[nodiscard]] VkSampler Find(const VariantKey& key) const noexcept;
-    VkSampler Emplace(VariantKey key);
+    VkSampler Emplace(VariantKey key, const SamplerBinding* fallback = nullptr);
 
     CustomBorderColorBudget custom_border_color_budget;
     std::vector<Variant> variants;
+    VkSampler default_handle{VK_NULL_HANDLE};
+    static constexpr size_t FAST_CACHE_SIZE = 4;
+    std::array<u32, FAST_CACHE_SIZE> fast_keys{~u32{0}, ~u32{0}, ~u32{0}, ~u32{0}};
+    std::array<VkSampler, FAST_CACHE_SIZE> fast_handles{};
+    u8 fast_cursor{};
 
     const Device* device_ptr{nullptr};
     const bool* ocarina_fsr_failed{}; ///< TextureCacheRuntime::ocarina_fsr_failed
@@ -901,7 +1113,32 @@ private:
     bool has_custom_border_colors{};
     bool has_srgb_border_color{};
     bool needs_swizzle_mapping{};
+    u8 variant_mask{};
 };
+
+inline VkSampler Sampler::HandleFor(const ImageView& image_view, bool is_depth) {
+    const u32 active = static_cast<u32>(variant_mask & image_view.SamplerFlags());
+    const u32 drop_cmp =
+        (static_cast<u32>(has_depth_comparison) & static_cast<u32>(!is_depth)) << 5;
+    static_assert(VariantKey::DROP_COMPARE_BIT == (1u << 5));
+    if ((active | drop_cmp) == 0 && !VideoCommon::RenderTrace::Enabled()) [[likely]] {
+        return default_handle;
+    }
+    if ((active & ImageView::SAMPLER_FLAG_DYNAMIC_LOD_BIAS) == 0 &&
+        !VideoCommon::RenderTrace::Enabled()) [[likely]] {
+        u32 key_bits = (active & 0x1Fu) | drop_cmp;
+        if ((active & ImageView::SAMPLER_FLAG_NON_IDENTITY_SWIZZLE) != 0 &&
+            (key_bits & VariantKey::DROP_CUSTOM_BORDER_BIT) == 0) {
+            key_bits |= image_view.PackedSwizzleBits();
+        }
+        for (size_t i = 0; i < FAST_CACHE_SIZE; ++i) {
+            if (fast_keys[i] == key_bits) [[likely]] {
+                return fast_handles[i];
+            }
+        }
+    }
+    return HandleForSlow(image_view, is_depth);
+}
 
 struct TextureCacheParams {
     static constexpr bool ENABLE_VALIDATION = true;
@@ -922,5 +1159,17 @@ struct TextureCacheParams {
 };
 
 using TextureCache = VideoCommon::TextureCache<TextureCacheParams>;
+
+/// Monotonic counter incremented whenever any VkImageView or VkSampler handle is destroyed,
+/// ensuring incremental descriptor-buffer mirrors and reuse checks never alias recycled handles.
+inline std::atomic<u64> g_descriptor_handle_destroy_epoch{0};
+
+[[nodiscard]] inline u64 DescriptorHandleDestroyEpoch() noexcept {
+    return g_descriptor_handle_destroy_epoch.load(std::memory_order_acquire);
+}
+
+inline void BumpDescriptorHandleDestroyEpoch() noexcept {
+    g_descriptor_handle_destroy_epoch.fetch_add(1, std::memory_order_release);
+}
 
 } // namespace Vulkan

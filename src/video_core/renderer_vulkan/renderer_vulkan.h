@@ -5,10 +5,12 @@
 
 #pragma once
 
+#include <array>
 #include <memory>
 #include <string>
 #include <variant>
 
+#include "video_core/vulkan_common/streamline_build.h"
 #include "common/dynamic_library.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/renderer_base.h"
@@ -130,6 +132,7 @@ private:
     vk::Instance instance;
 
     vk::DebugUtilsMessenger debug_messenger;
+    vk::DebugUtilsMessenger address_messenger;
 
     vk::SurfaceKHR surface;
 
@@ -148,13 +151,18 @@ private:
 #endif
     std::optional<TurboMode> turbo_mode;
 
-    Frame applet_frame;
+    // Keep the last completed recording available for applet readback while the GPU uses it.
+    std::array<Frame, 2> applet_frames{};
+    size_t latest_applet{};
 
     u64 output_format_key{~u64{}};
     u32 output_luminance_key{};
     VkSurfaceFormatKHR output_format{};
     f32 output_reference_white{};
     f32 output_peak{};
+
+    // DrawToFrame recreates the image when the layout size or format changes.
+    Frame screenshot_frame{};
 };
 
 } // namespace Vulkan

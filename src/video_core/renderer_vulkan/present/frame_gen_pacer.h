@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <optional>
 
@@ -15,6 +16,14 @@ struct FrameGenPlan {
     bool warm{};
 };
 
+/// The generations a game frame can present without the renderer waiting for a present frame:
+/// those free now, less one kept for the next game frame. Frame generation runs on FIFO, so when
+/// the display takes fewer presents than the game and its generated frames make (2x at 60 Hz),
+/// waiting for them would hold the game below its own rate. Generation steps back instead.
+[[nodiscard]] inline size_t GenerationsWithoutWaiting(size_t planned, size_t free_frames) {
+    return std::min(planned, free_frames > 0 ? free_frames - 1 : 0);
+}
+
 class FrameGenPacer {
 public:
     /// blocked: of the time since the last call, how long the renderer waited for the present
@@ -23,6 +32,12 @@ public:
                                     std::chrono::steady_clock::duration blocked = {});
 
     void Reset();
+
+    /// The generations really made for the frame just planned: none while the FPS gate pauses
+    /// frame generation or during its warm-up, so the rate without generation is measured then.
+    void NoteGenerated(size_t generations) {
+        issued_generations = generations;
+    }
 
     /// The smoothed time between real frames in seconds, or 0 while it is unknown.
     [[nodiscard]] f32 SmoothedInterval() const {

@@ -37,6 +37,7 @@ struct Jit::Impl final {
         HaltReason hr = core.Run(current_address_space, current_state, &halt_reason);
         PerformRequestedCacheInvalidation(hr);
         is_executing = false;
+        UpdateCounters();
         return hr;
     }
 
@@ -47,6 +48,7 @@ struct Jit::Impl final {
         HaltReason hr = core.Step(current_address_space, current_state, &halt_reason);
         PerformRequestedCacheInvalidation(hr);
         is_executing = false;
+        UpdateCounters();
         return hr;
     }
 
@@ -134,6 +136,14 @@ struct Jit::Impl final {
         current_state.exclusive_state = false;
     }
 
+    std::uint64_t GetTpidrEl0() const {
+        return conf.tpidr_el0 ? *conf.tpidr_el0 : 0;
+    }
+
+    void SetTpidrEl0(std::uint64_t) {}
+
+    void SetTpidrroEl0(std::uint64_t) {}
+
     bool IsExecuting() const {
         return is_executing;
     }
@@ -166,10 +176,29 @@ private:
         }
     }
 
+    // Adds what the address space compiled and cleared since the last call: JITs on the same
+    // host thread may share one Counters.
+    void UpdateCounters() {
+        if (!conf.counters) {
+            return;
+        }
+        const auto& stats = current_address_space.GetCompileStats();
+        conf.counters->blocks_compiled += stats.blocks_compiled - counted.blocks_compiled;
+        conf.counters->compile_ns += stats.compile_ns - counted.compile_ns;
+        conf.counters->cache_clears += stats.cache_clears - counted.cache_clears;
+        conf.counters->full_clears += stats.full_clears - counted.full_clears;
+        conf.counters->blocks_invalidated += stats.blocks_invalidated - counted.blocks_invalidated;
+        conf.counters->invalidated_bytes += stats.invalidated_bytes - counted.invalidated_bytes;
+        conf.counters->fastmem_recompiles += stats.fastmem_recompiles - counted.fastmem_recompiles;
+        conf.counters->code_bytes = current_address_space.GetUsedCodeBytes();
+        counted = stats;
+    }
+
     A64::UserConfig conf;
     A64JitState current_state{};
     A64AddressSpace current_address_space;
     A64Core core;
+    AddressSpace::CompileStats counted;
 
     volatile u32 halt_reason = 0;
 
@@ -262,6 +291,22 @@ std::array<Vector, 32> Jit::GetVectors() const {
     return ret;
 }
 
+std::uint64_t* Jit::RegistersData() noexcept {
+    return impl->Regs().data();
+}
+
+const std::uint64_t* Jit::RegistersData() const noexcept {
+    return impl->Regs().data();
+}
+
+std::uint64_t* Jit::VectorsData() noexcept {
+    return impl->VecRegs().data();
+}
+
+const std::uint64_t* Jit::VectorsData() const noexcept {
+    return impl->VecRegs().data();
+}
+
 void Jit::SetVectors(const std::array<Vector, 32>& value) {
     std::memcpy(impl->VecRegs().data(), value.data(), sizeof(value));
 }
@@ -293,6 +338,20 @@ void Jit::SetPstate(std::uint32_t value) {
 void Jit::ClearExclusiveState() {
     impl->ClearExclusiveState();
 }
+
+std::uint64_t Jit::GetTpidrEl0() const {
+    return impl->GetTpidrEl0();
+}
+
+void Jit::SetTpidrEl0(std::uint64_t value) {
+    impl->SetTpidrEl0(value);
+}
+
+void Jit::SetTpidrroEl0(std::uint64_t value) {
+    impl->SetTpidrroEl0(value);
+}
+
+void Jit::SetEnteredKernelPtr(std::uint8_t*) {}
 
 bool Jit::IsExecuting() const {
     return impl->IsExecuting();

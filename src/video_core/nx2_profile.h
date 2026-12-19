@@ -74,6 +74,10 @@ enum class Zone : u32 {
     WorkerIdle,           ///< VulkanWorker waiting for work
     PresentWait,          ///< Present waits for the Vulkan worker or a free presentation frame
     QueueSubmit,          ///< vkQueueSubmit
+    ComputeStorage,       ///< A dispatch reads and sizes its storage buffer bindings
+    ComputeImages,        ///< A dispatch's texture handles, image views and texture buffers
+    ComputeBuffers,       ///< A dispatch's buffer lookups, uploads, write marks and binds
+    ComputeDownloads,     ///< Early read downloads recorded right behind a dispatch
     Count,
 };
 
@@ -88,7 +92,8 @@ inline constexpr std::array<const char*, static_cast<size_t>(Zone::Count)> zone_
     "writer wait", "list submit wait", "list GPU wait", "graphics pipeline miss",
     "compute pipeline miss", "pipeline wait", "shader capture", "texture cache", "GPU wait",
     "present", "worker idle",
-    "present wait", "queue submit",
+    "present wait", "queue submit", "compute storage", "compute images", "compute buffers",
+    "compute downloads",
 };
 
 static_assert(static_cast<size_t>(Zone::Count) <= StutterTrace::ZoneSlots);
@@ -166,7 +171,7 @@ inline u64 Ticks() {
 struct ThreadData {
     std::array<u64, static_cast<size_t>(Zone::Count)> exclusive_ns{};
     std::array<u64, static_cast<size_t>(Zone::Count)> count{};
-    std::array<u64, 8> counters{}; ///< See Counter
+    std::array<u64, 11> counters{}; ///< See Counter
     std::array<u64, static_cast<size_t>(DrainSite::Count)> drain_ns{};
     std::array<u64, static_cast<size_t>(DrainSite::Count)> drain_count{};
     /// GPU waits by the zone they happened in (Other: outside every zone)
@@ -181,12 +186,34 @@ struct ThreadData {
 
 inline thread_local ThreadData t_data;
 
+#if defined(__GNUC__) || defined(__clang__)
+#define NX2_PROFILE_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define NX2_PROFILE_NOINLINE __declspec(noinline)
+#else
+#define NX2_PROFILE_NOINLINE
+#endif
+
 class Scope {
 public:
-    explicit Scope(Zone zone_) : zone{zone_}, enabled{g_zones_enabled} {
-        if (!enabled) {
-            return;
+    explicit Scope(Zone zone_) noexcept : enabled{g_zones_enabled} {
+        if (enabled) [[unlikely]] {
+            Enter(zone_);
         }
+    }
+
+    ~Scope() noexcept {
+        if (enabled) [[unlikely]] {
+            Exit();
+        }
+    }
+
+    Scope(const Scope&) = delete;
+    Scope& operator=(const Scope&) = delete;
+
+private:
+    NX2_PROFILE_NOINLINE void Enter(Zone zone_) noexcept {
+        zone = zone_;
         parent_child_ns = t_data.child_ns;
         t_data.child_ns = 0;
         parent = t_data.current;
@@ -196,13 +223,12 @@ public:
         if (traced) {
             outer = StutterTrace::Open(stutter_categories[static_cast<size_t>(zone)], start,
                                        static_cast<size_t>(zone));
+        } else {
+            outer = StutterTrace::Category::None;
         }
     }
 
-    ~Scope() {
-        if (!enabled) {
-            return;
-        }
+    NX2_PROFILE_NOINLINE void Exit() noexcept {
         const u64 end = Ticks();
         const u64 elapsed = end - start;
         auto& data = t_data;
@@ -224,18 +250,16 @@ public:
         }
     }
 
-    Scope(const Scope&) = delete;
-    Scope& operator=(const Scope&) = delete;
-
-private:
-    Zone zone;
-    Zone parent{Zone::Other};
     bool enabled;
-    bool traced{};
-    StutterTrace::Category outer{StutterTrace::Category::None};
-    u64 start{};
-    u64 parent_child_ns{};
+    bool traced;
+    StutterTrace::Category outer;
+    Zone zone;
+    Zone parent;
+    u64 start;
+    u64 parent_child_ns;
 };
+
+#undef NX2_PROFILE_NOINLINE
 
 /// Amounts counted on the GPU thread, logged per second with the zones.
 enum class Counter : u32 {
@@ -247,6 +271,9 @@ enum class Counter : u32 {
     SameValueWrites, ///< Of MethodWrites: the register already held the value
     AcquireChecks,  ///< Semaphore acquires evaluated
     AcquireWaits,   ///< Of AcquireChecks: not met yet (the channel waits)
+    ListCopies,     ///< Command list pages copied back after the work that wrote them
+    ListCopiesReused, ///< Of ListCopies: into the page's copy from earlier in the open tick
+    StagingCreates, ///< Vulkan staging buffers created
 };
 
 /// Method calls on this thread by method (3D registers on the back, macros on the front), and
@@ -367,6 +394,11 @@ inline void Report(const char* thread_name = "GPU thread", bool report_all_conte
     line += fmt::format(" | acquires {:.0f} ({:.0f} waited)",
                         static_cast<double>(data.counters[6]) * 1e9 / window,
                         static_cast<double>(data.counters[7]) * 1e9 / window);
+    line += fmt::format(" | list copies {:.0f} ({:.0f} into the open tick's copy) | staging "
+                        "buffers created {:.0f}",
+                        static_cast<double>(data.counters[8]) * 1e9 / window,
+                        static_cast<double>(data.counters[9]) * 1e9 / window,
+                        static_cast<double>(data.counters[10]) * 1e9 / window);
     std::string drains;
     for (size_t i = 0; i < data.drain_count.size(); ++i) {
         if (data.drain_count[i] != 0) {

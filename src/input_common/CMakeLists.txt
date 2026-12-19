@@ -64,6 +64,8 @@ else()
         helpers/joycon_driver.h
         helpers/rumble_mapping.cpp
         helpers/rumble_mapping.h
+        helpers/switch2_protocol.cpp
+        helpers/switch2_protocol.h
         helpers/joycon_protocol/calibration.cpp
         helpers/joycon_protocol/calibration.h
         helpers/joycon_protocol/common_protocol.cpp
@@ -85,6 +87,23 @@ else()
 
     target_link_libraries(input_common PRIVATE SDL3::SDL3)
     target_compile_definitions(input_common PRIVATE HAVE_SDL3)
+
+    # Switch 2 Pro Controller over Windows BLE GATT: MSVC uses C++/WinRT headers; MinGW/Clang uses
+    # the standard WinRT COM ABI headers shipped with mingw-w64.
+    if (WIN32)
+        if (MSVC)
+            target_sources(input_common PRIVATE
+                drivers/switch2_ble.cpp
+                drivers/switch2_ble.h)
+            target_link_libraries(input_common PRIVATE WindowsApp)
+        else()
+            target_sources(input_common PRIVATE
+                drivers/switch2_ble_mingw.cpp
+                drivers/switch2_ble.h)
+            target_link_libraries(input_common PRIVATE runtimeobject)
+        endif()
+        target_compile_definitions(input_common PRIVATE HAVE_SWITCH2_BLE)
+    endif()
 endif()
 
 if (ENABLE_LIBUSB)

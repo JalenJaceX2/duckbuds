@@ -80,7 +80,15 @@ public:
     explicit RenderWidget(GRenderWindow* parent) : QWidget(parent) {
         setAttribute(Qt::WA_NativeWindow);
         setAttribute(Qt::WA_PaintOnScreen);
-        if (QtCommon::GetWindowSystemType() == Core::Frontend::WindowSystemType::Wayland) {
+        // Only this widget needs a native window: it holds the graphics surface. On Windows, native
+        // ancestors (GRenderWindow, the central widget) and their native siblings (the loading
+        // screen, see AA_DontCreateNativeWidgetSiblings in main.cpp) cover the whole client area in
+        // single-window borderless fullscreen, where the menu and status bars are hidden. Qt then
+        // sees no exposed area left in the main window and stops painting it, so the loading
+        // screen froze until fullscreen was left.
+        const auto window_system = QtCommon::GetWindowSystemType();
+        if (window_system == Core::Frontend::WindowSystemType::Wayland ||
+            window_system == Core::Frontend::WindowSystemType::Windows) {
             setAttribute(Qt::WA_DontCreateNativeAncestors);
         }
     }
@@ -142,7 +150,6 @@ GRenderWindow::GRenderWindow(MainWindow* parent,
 
     mouse_update_timer.setInterval(default_mouse_update_timeout);
     connect(&mouse_update_timer, &QTimer::timeout, this, &GRenderWindow::UpdateMouse);
-    mouse_update_timer.start();
 }
 
 void GRenderWindow::ExecuteProgram(std::size_t program_index) {
@@ -178,18 +185,9 @@ bool GRenderWindow::IsShown() const {
     return !isMinimized();
 }
 
-// On Qt 5.0+, this correctly gets the size of the framebuffer (pixels).
-//
-// Older versions get the window size (density independent pixels),
-// and hence, do not support DPI scaling ("retina" displays).
-// The result will be a viewport that is smaller than the extent of the window.
 void GRenderWindow::OnFramebufferSizeChanged() {
-    // Screen changes potentially incur a change in screen DPI, hence we should update the
-    // framebuffer size
-    const qreal pixel_ratio = windowPixelRatio();
-    const u32 width = this->width() * pixel_ratio;
-    const u32 height = this->height() * pixel_ratio;
-    UpdateCurrentFramebufferLayout(width, height);
+    const auto framebuffer_size = size() * windowPixelRatio();
+    UpdateCurrentFramebufferLayout(framebuffer_size.width(), framebuffer_size.height());
 }
 
 void GRenderWindow::BackupGeometry() {
@@ -772,20 +770,27 @@ bool GRenderWindow::InitRenderTarget() {
     // Reset minimum required size to avoid resizing issues on the main window after restarting.
     setMinimumSize(1, 1);
 
-    resize(target_width, target_height);
+    // A separate render window keeps the size it was restored to when the user asked for that.
+    if (!isWindow() || !UISettings::values.preserve_window_size.GetValue()) {
+        resize(target_width, target_height);
+    }
 
     OnMinimalClientAreaChangeRequest(GetActiveConfig().min_client_area_size);
     OnFramebufferSizeChanged();
     BackupGeometry();
 
-    if (Settings::values.renderer_backend.GetValue() == Settings::RendererBackend::OpenGL_GLSL ||
-        Settings::values.renderer_backend.GetValue() == Settings::RendererBackend::OpenGL_GLASM ||
-        Settings::values.renderer_backend.GetValue() == Settings::RendererBackend::OpenGL_SPIRV)
-        return LoadOpenGL();
+    if ((Settings::values.renderer_backend.GetValue() == Settings::RendererBackend::OpenGL_GLSL ||
+         Settings::values.renderer_backend.GetValue() == Settings::RendererBackend::OpenGL_GLASM ||
+         Settings::values.renderer_backend.GetValue() == Settings::RendererBackend::OpenGL_SPIRV) &&
+        !LoadOpenGL()) {
+        return false;
+    }
+    mouse_update_timer.start();
     return true;
 }
 
 void GRenderWindow::ReleaseRenderTarget() {
+    mouse_update_timer.stop();
     if (child_widget) {
         layout()->removeWidget(child_widget);
         child_widget->deleteLater();
@@ -940,9 +945,9 @@ QStringList GRenderWindow::GetUnsupportedGLExtensions() const {
 void GRenderWindow::showEvent(QShowEvent* event) {
     QWidget::showEvent(event);
 
-    // windowHandle() is not initialized until the Window is shown, so we connect it here.
-    connect(windowHandle(), &QWindow::screenChanged, this, &GRenderWindow::OnFramebufferSizeChanged,
-            Qt::UniqueConnection);
+    // The top-level window's handle is not initialized until it is shown, so we connect it here.
+    connect(window()->windowHandle(), &QWindow::screenChanged, this,
+            &GRenderWindow::OnFramebufferSizeChanged, Qt::UniqueConnection);
 }
 
 bool GRenderWindow::eventFilter(QObject* object, QEvent* event) {

@@ -45,6 +45,10 @@ constexpr const wchar_t* MODEL = L"nvngx_dlss.dll";
 // The first DLSS with preset K.
 constexpr u32 MIN_DLSS_MAJOR = 310;
 
+// What DLSS super resolution loads from the loader's folder besides the loader and the model:
+// sl.dlss.dll needs sl.common.dll.
+constexpr std::array<const char*, 2> DLSS_PLUGIN_FILES{"sl.common.dll", "sl.dlss.dll"};
+
 // Everything frame generation loads from the loader's folder. The SR plugins are here too: a local
 // sl.dlss_g.dll has to come with the sl.common.dll of its own release. Reflex on Vulkan goes
 // through NvLowLatencyVk.dll.
@@ -84,6 +88,7 @@ struct State {
     std::atomic<bool> frame_gen_available{};
     std::mutex frame_gen_reason_mutex;
     std::string frame_gen_reason;
+    bool requested{};
     bool started{};
     bool attached{};
 };
@@ -98,6 +103,8 @@ int LogLevel() {
     return value ? std::atoi(value) : 0;
 }
 
+std::atomic<u64> logged_problems{};
+
 void LogFromStreamline(sl::LogType type, const char* message) {
     std::string_view text{message ? message : ""};
     while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) {
@@ -105,9 +112,11 @@ void LogFromStreamline(sl::LogType type, const char* message) {
     }
     switch (type) {
     case sl::LogType::eError:
+        logged_problems.fetch_add(1, std::memory_order_relaxed);
         LOG_ERROR(Render_Vulkan, "Streamline: {}", text);
         break;
     case sl::LogType::eWarn:
+        logged_problems.fetch_add(1, std::memory_order_relaxed);
         LOG_WARNING(Render_Vulkan, "Streamline: {}", text);
         break;
     default:
@@ -502,24 +511,35 @@ DlssFiles FindDlssFiles() {
     files.model_version = VersionText(files.model);
     files.app_model_version = VersionText(files.app_model);
     // A Streamline module loads only with the sl.common.dll and loader of its own release.
-    std::string streamline_version = files.interposer_version;
-    for (const char* const name : FRAME_GEN_FILES) {
-        const std::filesystem::path path = files.folder / name;
-        if (!std::filesystem::is_regular_file(path, ec)) {
-            files.frame_gen_missing.emplace_back(name);
-            continue;
+    const auto check = [&files, &ec](std::span<const char* const> names,
+                                     std::vector<std::string>& missing) {
+        std::string streamline_version = files.interposer_version;
+        bool mixed = false;
+        for (const char* const name : names) {
+            const std::filesystem::path path = files.folder / name;
+            if (!std::filesystem::is_regular_file(path, ec)) {
+                missing.emplace_back(name);
+                continue;
+            }
+            if (!std::string_view{name}.starts_with("sl.")) {
+                continue;
+            }
+            const std::string version = VersionText(path);
+            if (streamline_version.empty()) {
+                streamline_version = version;
+            } else if (!version.empty() && version != streamline_version) {
+                mixed = true;
+            }
         }
-        if (!std::string_view{name}.starts_with("sl.")) {
-            continue;
-        }
-        const std::string version = VersionText(path);
-        if (streamline_version.empty()) {
-            streamline_version = version;
-        } else if (!version.empty() && version != streamline_version) {
-            files.streamline_mixed = true;
-        }
-    }
+        return mixed;
+    };
+    files.dlss_mixed = check(DLSS_PLUGIN_FILES, files.dlss_missing);
+    files.streamline_mixed = check(FRAME_GEN_FILES, files.frame_gen_missing);
     return files;
+}
+
+std::span<const char* const> DlssPluginFiles() {
+    return DLSS_PLUGIN_FILES;
 }
 
 std::span<const char* const> FrameGenFiles() {
@@ -536,12 +556,31 @@ bool FrameGenRequested() {
            }) == VideoCore::DlssgBlock::None;
 }
 
+bool Requested() {
+    return GetState().requested;
+}
+
+bool DlssWanted() {
+    // EDEN_NX2_DLSS_REPLACEMENT=dlss or fsr overrides the setting (and leaves it alone).
+    static const std::string env = [] {
+        const char* const value = std::getenv("EDEN_NX2_DLSS_REPLACEMENT");
+        return std::string{value ? value : ""};
+    }();
+    if (env == "dlss" || env == "fsr") {
+        return env == "dlss";
+    }
+    return Settings::GetNvidiaDlssRuntimeSettings().enabled;
+}
+
 bool Start(void* window) {
     State& state = GetState();
     if (state.started) {
         return true;
     }
-    if (!Settings::values.nvidia_dlss.GetValue()) {
+    // Nothing of NVIDIA's is loaded and no swapchain call is hooked unless DLSS is asked for when
+    // the game starts: the interposer hooks every present, so FSR 3.1 sessions keep it out.
+    state.requested = DlssWanted();
+    if (!state.requested) {
         return false;
     }
     SetFrameGenReason(state, "NVIDIA Streamline did not start; the log above says why");
@@ -614,8 +653,9 @@ bool Start(void* window) {
     if (const sl::Result result = api.get_feature_requirements(sl::kFeatureDLSS, requirements);
         result != sl::Result::eOk) {
         LOG_WARNING(Render_Vulkan,
-                    "Streamline found no DLSS plugin (result {}); put sl.dlss.dll next to "
-                    "sl.interposer.dll or install the NVIDIA app. Using FSR 3.1",
+                    "Streamline found no DLSS plugin (result {}); put sl.common.dll and "
+                    "sl.dlss.dll next to sl.interposer.dll (the Graphics settings can download "
+                    "them) or install the NVIDIA app. Using FSR 3.1",
                     static_cast<int>(result));
         api.shutdown();
         return false;
@@ -853,6 +893,10 @@ void DisableFrameGen(std::string_view reason) {
 bool IsDlssAvailable() {
     const State& state = GetState();
     return state.started && state.attached;
+}
+
+u64 LoggedProblems() {
+    return logged_problems.load(std::memory_order_relaxed);
 }
 
 bool FrameGenSession() {

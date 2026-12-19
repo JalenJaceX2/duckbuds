@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "common/common_types.h"
+#include "video_core/nx2_backx.h"
 
 namespace Tegra {
 class MemoryManager;
@@ -61,12 +62,33 @@ inline constexpr std::array<const char*, static_cast<size_t>(Reason::Count)> rea
     "memory map",
 };
 
-inline std::atomic<bool> g_enabled{true};
+/// Read by every thread: on its own cache line, away from the serials the breaks bump.
+alignas(64) inline std::atomic<bool> g_enabled{true};
 
 /// Whether pipelines take their vertex input as dynamic state (VK_EXT_vertex_input_dynamic_state):
 /// then the vertex attribute formats are draw parameters, as only each attribute's type class is
 /// in the pipeline key. Set by the pipeline cache before the GPU threads run, read on the back.
 inline std::atomic<bool> g_dynamic_vertex_input{};
+
+/// Whether vertex stream strides, enables and divisors are dynamic state too: dynamic vertex
+/// input with extended dynamic state keeps them out of the pipeline key, and UpdateVertexInput
+/// and the vertex buffer binds record them for every draw. Set with g_dynamic_vertex_input.
+inline std::atomic<bool> g_dynamic_vertex_streams{};
+
+/// Vulkan renderer dynamic state capabilities (set once by PipelineCache before GPU threads run).
+/// Default false so OpenGL and standalone unit tests keep strict register-break semantics.
+inline std::atomic<bool> g_dynamic_core_states{};
+inline std::atomic<bool> g_dynamic_extended_state{};
+inline std::atomic<bool> g_dynamic_extended_state2{};
+
+[[nodiscard]] inline u8 DynamicStateFlags() noexcept {
+    return static_cast<u8>(
+        (g_dynamic_vertex_input.load(std::memory_order_relaxed) ? 1u : 0u) |
+        (g_dynamic_vertex_streams.load(std::memory_order_relaxed) ? 2u : 0u) |
+        (g_dynamic_core_states.load(std::memory_order_relaxed) ? 4u : 0u) |
+        (g_dynamic_extended_state.load(std::memory_order_relaxed) ? 8u : 0u) |
+        (g_dynamic_extended_state2.load(std::memory_order_relaxed) ? 16u : 0u));
+}
 
 /// Any thread: whether fast draws run (always, unless a test turned them off). The rasterizer
 /// latches it per draw (on the thread that draws) and starts with a full resolve when it turns on.
@@ -105,15 +127,104 @@ inline thread_local bool t_serial_bumped{};
 /// Bumped where the guest CPU may have synchronised with the GPU: fences, semaphores, syncpoints,
 /// reports, frames, other engines and requests from other threads. After one the guest may have
 /// written memory the caches were not told about (pages that aren't write-protected), so uniform
-/// keeps read their buffers again.
-inline std::atomic<u64> g_sync_serial{1};
+/// keeps read their buffers again. As with the serial above, the thread that reads it skips the
+/// locked add once it bumped it since that read (every method of another engine notes a sync).
+alignas(64) inline std::atomic<u64> g_sync_serial{1};
+inline thread_local bool t_reads_sync_serial{};
+inline thread_local bool t_sync_serial_bumped{};
 
 inline void NoteSync() {
-    g_sync_serial.fetch_add(1, std::memory_order_relaxed);
+    if (!(t_reads_sync_serial && t_sync_serial_bumped)) {
+        g_sync_serial.fetch_add(1, std::memory_order_relaxed);
+        t_sync_serial_bumped = t_reads_sync_serial;
+    }
 }
 
 [[nodiscard]] inline u64 SyncSerial() {
+    t_reads_sync_serial = true;
+    t_sync_serial_bumped = false;
     return g_sync_serial.load(std::memory_order_acquire);
+}
+
+/// Whether #2173 equal-data constant buffer delta skipping is active. Enabled by default for
+/// games like Donkey Kong Bananza and unit tests; disabled for The Duskbloods where the per-write
+/// seq_cst fences and cross-core atomic RMWs cost more on guest CPU/GPU front threads than equal
+/// constant-buffer skips save.
+alignas(64) inline std::atomic<bool> g_cb_equal_skip{true};
+
+[[nodiscard]] inline bool CbEqualSkipEnabled() noexcept {
+    return g_cb_equal_skip.load(std::memory_order_relaxed);
+}
+
+inline void SetCbEqualSkip(bool enabled) noexcept {
+    g_cb_equal_skip.store(enabled, std::memory_order_relaxed);
+}
+
+/// Raised when memory may have changed without a delta record since a full resolve read the
+/// texture handles a delta draw keeps (NoteHandlesRead clears it): a guest CPU write to memory the
+/// GPU caches watch, or pages starting or ending being watched (writes to unwatched pages tell no
+/// one). Constant buffer data equal to memory stays out of the delta only while neither it nor the
+/// sync serial changed and no change is landing: memory could hold bytes that resolve never read
+/// (a CPU write A -> B followed by an upload of B) otherwise.
+/// Kept on separate cache lines from g_changes_landing and g_handles_sync_serial to avoid cross-core
+/// false sharing between CPU writers and the GPU back thread.
+alignas(64) inline std::atomic<bool> g_memory_changed{};
+/// Changes begun and not yet flagged: a write stores its bytes after BeginMemoryChange, and a
+/// clear between the two must not lose it.
+alignas(64) inline std::atomic<u32> g_changes_landing{};
+alignas(64) inline u64 g_handles_sync_serial{}; ///< SyncSerial at NoteHandlesRead (the thread that draws)
+
+/// Any thread, before a change EndMemoryChange flags (guest CPU writes, watched page changes).
+inline void BeginMemoryChange() {
+    if (!g_cb_equal_skip.load(std::memory_order_relaxed)) [[likely]] {
+        return;
+    }
+    g_changes_landing.fetch_add(1, std::memory_order_relaxed);
+    // Visible before the bytes: a comparison that finds them finds the change landing too.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
+/// Once the change landed. `changed` false ends a BeginMemoryChange that changed nothing.
+inline void EndMemoryChange(bool changed = true) {
+    if (!g_cb_equal_skip.load(std::memory_order_relaxed)) [[likely]] {
+        return;
+    }
+    if (changed) {
+        // Between the bytes and the flag's load, as NoteHandlesRead fences between its clear and
+        // the resolve's reads: either this load sees the clear, and the flag is set again, or the
+        // resolve's reads see the bytes. Without it a load could read the flag still set from
+        // before a clear while the bytes were not yet visible to the resolve, and the clear then
+        // hid the write.
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (!g_memory_changed.load(std::memory_order_relaxed)) {
+            g_memory_changed.store(true, std::memory_order_relaxed);
+        }
+    }
+    g_changes_landing.fetch_sub(1, std::memory_order_release);
+}
+
+/// The thread that draws, before a full resolve reads the pipeline's texture handles.
+inline void NoteHandlesRead() {
+    if (!g_cb_equal_skip.load(std::memory_order_relaxed)) [[likely]] {
+        return;
+    }
+    g_memory_changed.store(false, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    g_handles_sync_serial = SyncSerial();
+}
+
+/// The thread that draws, after comparing data with memory: whether memory still holds what the
+/// last full resolve read, apart from writes the delta recorded, wherever writes notify (the
+/// caller checks that the pages are watched, after this). After a sync the guest may have
+/// written pages the caches don't watch.
+[[nodiscard]] inline bool HandleMemoryUnchanged() {
+    if (!g_cb_equal_skip.load(std::memory_order_relaxed)) [[likely]] {
+        return false;
+    }
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return g_changes_landing.load(std::memory_order_acquire) == 0 &&
+           !g_memory_changed.load(std::memory_order_relaxed) &&
+           g_sync_serial.load(std::memory_order_relaxed) == g_handles_sync_serial;
 }
 
 inline void Break(Reason reason, u32 method = 0) {
@@ -127,10 +238,16 @@ inline void Break(Reason reason, u32 method = 0) {
         return;
     }
     g_last_break.store(static_cast<u32>(reason) | (method << 8), std::memory_order_relaxed);
-    if (!(t_reads_serial && t_serial_bumped)) {
+    // The Duskbloods (before #1586): every break bumps.
+    if (!(t_reads_serial && t_serial_bumped) || BackX::DuskOff(BackX::DuskPiece::BreakSkip)) {
         g_serial.fetch_add(1, std::memory_order_relaxed);
         t_serial_bumped = t_reads_serial;
     }
+}
+
+/// Unsplit counterparts of commands whose split entries already end draw reuse.
+inline void BreakUnsplit(Reason reason) {
+    Break(reason);
 }
 
 /// The thread that draws: what it compares fast draws with (and from then on its next break
@@ -176,7 +293,7 @@ private:
 };
 
 /// Light changes since the last draw that can reach texture handles. Written and read on the
-/// thread that runs the 3D engine and the rasterizer (the split's back).
+/// thread that runs the 3D engine and the rasterizer (the back, or sole GPU thread).
 struct Delta {
     static constexpr size_t MaxWrites = 16;
 

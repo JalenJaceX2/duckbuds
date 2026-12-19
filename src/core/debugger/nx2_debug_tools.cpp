@@ -25,6 +25,7 @@
 #include "common/stb.h"
 #include "core/core.h"
 #include "core/core_timing.h"
+#include "core/debugger/nx2_bug_bundle.h"
 #include "core/debugger/nx2_debug_server.h"
 #include "core/debugger/nx2_debug_tools.h"
 #include "core/frontend/framebuffer_layout.h"
@@ -32,8 +33,16 @@
 #include "core/memory.h"
 #include "hid_core/hid_core.h"
 #include "video_core/gpu.h"
+#include "video_core/nx2_backx.h"
+#include "video_core/gpu_trace/recorder.h"
+#include "video_core/gpu_split.h"
 #include "video_core/nx2_debug_control.h"
+#include "video_core/nx2_perf.h"
 #include "video_core/renderer_base.h"
+
+#ifdef DUSK_PROFILE_GENERATION
+extern "C" int __llvm_profile_write_file();
+#endif
 
 namespace Core::Nx2Debug {
 
@@ -78,7 +87,9 @@ struct ToolState {
     u64 captures{};
     u64 screenshots{};
     u64 samples{};
+    u64 traces{};
     u64 gpu_reads{};
+    u64 draw_lists{};
     std::atomic<bool> stopping{};
 };
 
@@ -162,11 +173,11 @@ bool IsVulkan() {
 
 /// Waits for a future in short slices so a stopping server does not wait out the timeout.
 template <typename T>
-bool WaitReady(const ToolState& state, std::future<T>& future, std::chrono::milliseconds timeout) {
+bool WaitReady(const std::atomic<bool>& stop, std::future<T>& future,
+               std::chrono::milliseconds timeout) {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (future.wait_for(50ms) != std::future_status::ready) {
-        if (state.stopping.load(std::memory_order_relaxed) ||
-            std::chrono::steady_clock::now() >= deadline) {
+        if (stop.load(std::memory_order_relaxed) || std::chrono::steady_clock::now() >= deadline) {
             return false;
         }
     }
@@ -206,7 +217,62 @@ json Status(ToolState& state, const json& params) {
         {"dump_dir", state.dump_directory.generic_string()},
         {"log_filter", state.log_filter},
         {"rejected", HexList(VideoCore::Nx2Debug::RejectedHashes())},
+        {"dlss", [] {
+             std::scoped_lock lock{VideoCommon::Nx2Perf::g_dlss_stats_mutex};
+             return VideoCommon::Nx2Perf::g_dlss_stats;
+         }()},
     };
+}
+
+/// The last upscales' inputs (Nx2Perf::PushUpscale), oldest first: {count} (default 64, at most
+/// 256). An entry's anomalies: stale (an input not written since the previous upscale), scale
+/// (inputs at different scales), region (inputs of different sizes or a region outside them),
+/// not_run (the upscaler did not run on them).
+json UpscaleInputs(ToolState&, const json& params) {
+    namespace Perf = VideoCommon::Nx2Perf;
+    const auto records = Perf::UpscaleRing(static_cast<size_t>(Param<int>(params, "count", 64, 1, 256)));
+    const auto input = [](const Perf::UpscaleInput& i) -> json {
+        if (i.gpu_addr == 0) {
+            return nullptr;
+        }
+        return {{"address", HexAddress(i.gpu_addr)},
+                {"size", {i.width, i.height}},
+                {"scaled", i.scaled},
+                {"age", i.age}};
+    };
+    json out = json::array();
+    for (const auto& r : records) {
+        json anomalies = json::array();
+        const bool has_depth = r.depth.gpu_addr != 0;
+        if (r.color.age > 0 || r.motion.age > 0 || (has_depth && r.depth.age > 0)) {
+            anomalies.push_back("stale");
+        }
+        if (r.motion.scaled != r.color.scaled || (has_depth && r.depth.scaled != r.color.scaled)) {
+            anomalies.push_back("scale");
+        }
+        const auto same = [&](const Perf::UpscaleInput& i) {
+            return i.width == r.color.width && i.height == r.color.height;
+        };
+        if (!same(r.motion) || (has_depth && !same(r.depth)) || r.region_width > r.color.width ||
+            r.region_height > r.color.height) {
+            anomalies.push_back("region");
+        }
+        if (r.outcome != Perf::UpscaleOutcome::Ran) {
+            anomalies.push_back("not_run");
+        }
+        out.push_back({{"frame", r.frame},
+                       {"color", input(r.color)},
+                       {"depth", input(r.depth)},
+                       {"motion", input(r.motion)},
+                       {"region", {r.region_width, r.region_height}},
+                       {"jitter", {r.jitter[0], r.jitter[1]}},
+                       {"motion_scale", {r.motion_scale[0], r.motion_scale[1]}},
+                       {"reset", r.reset},
+                       {"outcome", std::string{Perf::UpscaleOutcomeNames[static_cast<size_t>(
+                                       r.outcome)]}},
+                       {"anomalies", std::move(anomalies)}});
+    }
+    return {{"records", std::move(out)}};
 }
 
 json FrameTimes(ToolState& state, const json& params) {
@@ -234,7 +300,8 @@ json FrameTimes(ToolState& state, const json& params) {
 
 } // Anonymous namespace
 
-json ReadFrameTimes(u64 before, u64 after, u64 begin_ns, u64 end_ns, double refresh_hz) {
+json ReadFrameTimes(u64 before, u64 after, u64 begin_ns, u64 end_ns, double refresh_hz,
+                    size_t recent_limit) {
     const u64 capacity = g_nx2_present_times_ns.size();
     bool truncated = after < before || after - before > capacity;
     const u64 first = (std::max)(before + 1, after > capacity ? after - capacity + 1 : u64{1});
@@ -259,7 +326,8 @@ json ReadFrameTimes(u64 before, u64 after, u64 begin_ns, u64 end_ns, double refr
 
     std::ranges::reverse(intervals);
     json recent = json::array();
-    for (size_t i = intervals.size() > 120 ? intervals.size() - 120 : 0; i < intervals.size(); ++i) {
+    for (size_t i = intervals.size() > recent_limit ? intervals.size() - recent_limit : 0;
+         i < intervals.size(); ++i) {
         recent.push_back(std::round(intervals[i] * 10.0) / 10.0);
     }
     std::ranges::sort(intervals);
@@ -297,28 +365,30 @@ json ReadFrameTimes(u64 before, u64 after, u64 begin_ns, u64 end_ns, double refr
             {"min_ms", frames == 0 ? 0.0 : intervals.front()},
             {"vsync_buckets", {{"1", share(0)}, {"2", share(1)}, {"3", share(2)}, {"4+", share(3)}}},
             {"stutters", stutters},
+            {"longest_ms", json(std::vector<double>(intervals.rbegin(),
+                                                    intervals.rbegin() +
+                                                        static_cast<std::ptrdiff_t>(
+                                                            (std::min<size_t>)(frames, 10))))},
             {"intervals_ms", std::move(recent)},
             {"truncated", truncated}};
 }
 
-namespace {
 
-json Screenshot(ToolState& state, const json& params) {
-    auto& renderer = state.system.GPU().Renderer();
+Png CaptureScreenshot(System& system, u32 height, std::chrono::seconds timeout,
+                      const std::atomic<bool>& stop) {
+    auto& renderer = system.GPU().Renderer();
     if (renderer.IsScreenshotPending()) {
         throw std::runtime_error{"a screenshot is already pending: no frame was presented since"};
     }
-    const u32 height = Param<u32>(params, "height", 720, 144, 2160);
     const auto layout = Layout::DefaultFrameLayout(height * 16 / 9, height);
     const auto pixels = std::make_shared<std::vector<u8>>(size_t{layout.width} * layout.height * 4);
     const auto done = std::make_shared<std::promise<bool>>();
     auto future = done->get_future();
     renderer.RequestScreenshot(
         pixels->data(), [pixels, done](bool invert_y) { done->set_value(invert_y); }, layout);
-    const int timeout = Param<int>(params, "timeout_s", 5, 1, 30);
-    if (!WaitReady(state, future, std::chrono::seconds{timeout})) {
-        throw std::runtime_error{
-            fmt::format("no frame was presented within {} s (paused or loading?)", timeout)};
+    if (!WaitReady(stop, future, timeout)) {
+        throw std::runtime_error{fmt::format(
+            "no frame was presented within {} s (paused or loading?)", timeout.count())};
     }
     const bool invert_y = future.get();
     std::vector<u8> rgb(size_t{layout.width} * layout.height * 3);
@@ -331,13 +401,23 @@ json Screenshot(ToolState& state, const json& params) {
             target[2] = source[0];
         }
     }
-    std::vector<u8> png;
-    if (!stbi_write_png_to_func(AppendPng, &png, static_cast<int>(layout.width),
+    Png png{.bytes = {}, .width = layout.width, .height = layout.height};
+    if (!stbi_write_png_to_func(AppendPng, &png.bytes, static_cast<int>(layout.width),
                                 static_cast<int>(layout.height), 3, rgb.data(),
                                 static_cast<int>(layout.width * 3))) {
         throw std::runtime_error{"PNG encoding failed"};
     }
-    json result = {{"width", layout.width}, {"height", layout.height}};
+    return png;
+}
+
+namespace {
+
+json Screenshot(ToolState& state, const json& params) {
+    const Png shot = CaptureScreenshot(
+        state.system, Param<u32>(params, "height", 720, 144, 2160),
+        std::chrono::seconds{Param<int>(params, "timeout_s", 5, 1, 30)}, state.stopping);
+    const std::vector<u8>& png = shot.bytes;
+    json result = {{"width", shot.width}, {"height", shot.height}};
     if (params.value("save", false)) {
         std::filesystem::create_directories(state.dump_directory);
         const auto path =
@@ -456,6 +536,28 @@ json CaptureFrame(ToolState& state, const json& params) {
     };
 }
 
+json CaptureBundle(ToolState& state, const json& params) {
+    BugBundle bundle{
+        state.system,
+        {.trigger = "debug_server",
+         .directory = state.dump_directory / "bug-reports",
+         .size_limit = Param<u64>(params, "size_limit_mib", BugBundle::DEFAULT_SIZE_LIMIT >> 20, 1,
+                                  100)
+                       << 20,
+         .capture_timeout = std::chrono::seconds{Param<int>(params, "timeout_s", 90, 5, 600)}}};
+    bundle.Capture(state.stopping);
+    const BugBundle::Result result = bundle.Write(params.value("description", std::string{}));
+    return {
+        {"path", result.path.generic_string()},
+        {"bytes", result.bytes},
+        {"dropped", result.dropped},
+        {"frame_error", result.frame_error},
+        {"manifest", result.manifest},
+        {"index_command", fmt::format("python3 -I tools/nx2/bundle_index.py \"{}\"",
+                                      result.path.generic_string())},
+    };
+}
+
 json RejectShaders(ToolState&, const json& params) {
     if (!IsVulkan()) {
         throw std::runtime_error{"runtime rejection needs the Vulkan renderer"};
@@ -474,6 +576,423 @@ json RejectShaders(ToolState&, const json& params) {
         result["note"] = "no frame was presented yet; the change applies at the next frame end";
     }
     return result;
+}
+
+json DrawFilterJson(const VideoCore::Nx2Debug::DrawFilter& filter) {
+    return {{"range", {filter.range_begin, filter.range_end}},
+            {"vs", HexList(filter.vs)},
+            {"ps", HexList(filter.ps)},
+            {"lines", filter.lines},
+            {"rt0", HexAddress(filter.rt0)}};
+}
+
+/// Replaces the draw filter: {range: [a, b]?, vs: [hash]?, ps: [hash]?, lines?, rt0?} or
+/// {spec: "<EDEN_NX2_DRAW_SKIP text>"}; {} clears it. Skips only the draw calls, at the next frame.
+json DrawSkip(ToolState&, const json& params) {
+    if (!IsVulkan()) {
+        throw std::runtime_error{"draw_skip needs the Vulkan renderer"};
+    }
+    VideoCore::Nx2Debug::DrawFilter filter;
+    if (params.contains("spec")) {
+        try {
+            filter = VideoCore::Nx2Debug::ParseDrawFilter(params.at("spec").get<std::string>());
+        } catch (const std::invalid_argument& error) {
+            throw std::runtime_error{error.what()};
+        }
+    }
+    if (const json& range = params.value("range", json::array()); !range.empty()) {
+        if (!range.is_array() || range.size() != 2) {
+            throw std::runtime_error{"range must be [first, end) as two draw indices"};
+        }
+        filter.range_begin = range[0].get<u32>();
+        filter.range_end = range[1].get<u32>();
+    }
+    for (const json& hash : params.value("vs", json::array())) {
+        filter.vs.push_back(ParseShaderHash(hash.get<std::string>()));
+    }
+    for (const json& hash : params.value("ps", json::array())) {
+        filter.ps.push_back(ParseShaderHash(hash.get<std::string>()));
+    }
+    filter.lines |= params.value("lines", false);
+    if (params.contains("rt0")) {
+        filter.rt0 = AddressParam(params, "rt0");
+    }
+    const u64 generation = VideoCore::Nx2Debug::SetDrawFilter(filter);
+    const int timeout = Param<int>(params, "timeout_s", 5, 0, 60);
+    const bool applied =
+        VideoCore::Nx2Debug::WaitDrawFilterApplied(generation, std::chrono::seconds{timeout});
+    json result = {{"filter", DrawFilterJson(filter)}, {"active", !filter.Empty()}, {"applied", applied}};
+    if (!applied) {
+        result["note"] = "no frame was presented yet; the filter applies at the next frame end";
+    }
+    return result;
+}
+
+// Live optimisation switches (perf_sites / perf_slow / perf_flip): Nx2Perf::LiveState, applied
+// by the rasterizer at the next frame end.
+namespace Perf = VideoCommon::Nx2Perf;
+
+/// What the slow path of each site costs, roughly (for spacing screenshots after a flip).
+constexpr std::array<std::string_view, Perf::SiteNames.size()> SiteCosts{
+    "low",    "low",  "medium", "medium", "low",  "low",    "low",    "low",  "high",
+    "medium", "low",  "medium", "high",   "medium", "low", "high", "high (new pipelines)", "medium",
+    "medium", "medium",
+};
+
+json LiveJson(const Perf::LiveState& live) {
+    json sites = json::array();
+    const u32 slow = live.Effective();
+    for (size_t i = 0; i < Perf::SiteNames.size(); ++i) {
+        sites.push_back({{"name", Perf::SiteNames[i]},
+                         {"state", (slow >> i & 1) != 0 ? "slow" : "fast"},
+                         {"named", (live.named >> i & 1) != 0},
+                         {"live", true},
+                         {"cost", SiteCosts[i]}});
+    }
+    json pieces = json::object();
+    for (size_t i = 0; i < VideoCommon::BackX::DuskPieceNames.size(); ++i) {
+        pieces[std::string{VideoCommon::BackX::DuskPieceNames[i]}] =
+            (live.dusk_off >> i & 1) != 0 ? "old" : "upstream";
+    }
+    const auto control = [](int value) -> json {
+        return value < 0 ? json("default") : json(value);
+    };
+    return {
+        {"verify", live.verify},
+        {"sites", std::move(sites)},
+        {"backx", std::move(pieces)},
+        {"inline_defer", (slow >> static_cast<u32>(Perf::Site::InlineDefer) & 1) == 0 ? 1 : 0},
+        {"uboreuse", control(live.uboreuse)},
+        {"frames_ahead", control(live.frames_ahead)},
+        {"fence_batch", control(live.fence_batch)},
+        {"sync_submit", control(live.sync_submit)},
+        {"dlss_tight", control(live.dlss_tight)},
+        {"dlss_hdr", control(live.dlss_hdr)},
+        {"dlss_auto_exposure", control(live.dlss_auto_exposure)},
+        {"dlss_preset", live.dlss_preset < 0
+                            ? json("default")
+                            : json(Settings::CanonicalizeEnum(
+                                  static_cast<Settings::NvidiaDlssPreset>(live.dlss_preset)))},
+        {"dusk_dlss_m", control(live.dusk_dlss_m)},
+        {"rescale_pin", control(live.rescale_pin)},
+        {"pin_main", control(live.pin_main)},
+        {"pin_strict", control(live.pin_strict)},
+        {"pin_blit", control(live.pin_blit)},
+        {"main_partner", control(live.main_partner)},
+        {"pass_timing", control(live.pass_timing)},
+        {"alias", [&] {
+             json alias = json::object();
+             for (size_t i = 0; i < Perf::AliasNames.size(); ++i) {
+                 alias[std::string{Perf::AliasNames[i]}] = (live.alias >> i & 1) != 0 ? 1 : 0;
+             }
+             alias["alias_sync_always"] = control(live.alias_sync);
+             return alias;
+         }()},
+        {"alias_stats", [] {
+             json stats = json::object();
+             for (size_t i = 0; i < Perf::AliasStatNames.size(); ++i) {
+                 stats[std::string{Perf::AliasStatNames[i]}] =
+                     Perf::g_alias_stats_last[i].load(std::memory_order_relaxed);
+             }
+             return stats;
+         }()},
+        {"start_time_only",
+         {"state_blocks: the split front decides whether it sends register blocks when it starts "
+          "(the back's handling of them is live)",
+          "EDEN_NX2_SPLIT, EDEN_NX2_HOSTTIMING_PRIO and every switch not listed here"}},
+    };
+}
+
+/// Queues `live` for the next frame end and waits (timeout_s, default 5) until it is applied.
+json ApplyLiveParams(ToolState& state, const json& params, const Perf::LiveState& live) {
+    if (!IsVulkan()) {
+        throw std::runtime_error{"live switches need the Vulkan renderer (applied at its frame end)"};
+    }
+    const u64 request = Perf::RequestLive(live);
+    const auto timeout = std::chrono::seconds{Param<int>(params, "timeout_s", 5, 0, 60)};
+    const auto begin = std::chrono::steady_clock::now();
+    while (Perf::g_live_applied.load(std::memory_order_acquire) < request &&
+           std::chrono::steady_clock::now() - begin < timeout &&
+           !state.stopping.load(std::memory_order_relaxed)) {
+        std::this_thread::sleep_for(10ms);
+    }
+    const bool applied = Perf::g_live_applied.load(std::memory_order_acquire) >= request;
+    json result = LiveJson(applied ? Perf::CurrentLive() : live);
+    result["applied"] = applied;
+    result["request"] = request;
+    result["frame"] = Perf::g_live_applied_frame.load(std::memory_order_relaxed);
+    result["presents"] = g_nx2_present_count.load(std::memory_order_relaxed);
+    if (!applied) {
+        result["note"] = "no frame end yet; the change applies at the next one";
+    }
+    return result;
+}
+
+u32 SiteBit(std::string_view name) {
+    for (size_t i = 0; i < Perf::SiteNames.size(); ++i) {
+        if (Perf::SiteNames[i] == name) {
+            return 1u << i;
+        }
+    }
+    throw std::runtime_error{"unknown site \"" + std::string{name} + "\" (see perf_sites)"};
+}
+
+/// Every Nx2Perf site, fast or slow now, and the other live controls.
+json PerfSites(ToolState&, const json&) {
+    json result = LiveJson(Perf::CurrentLive());
+    result["pending"] = Perf::g_live_requested.load(std::memory_order_relaxed) !=
+                        Perf::g_live_applied.load(std::memory_order_relaxed);
+    result["frame"] = Perf::g_live_applied_frame.load(std::memory_order_relaxed);
+    return result;
+}
+
+/// {sites: [name, ...] | "all" | [], verify?: bool (default false)}: replaces the slow set
+/// (inline_defer included; [] is everything fast, the normal state).
+json PerfSlow(ToolState& state, const json& params) {
+    Perf::LiveState live = Perf::TargetLive();
+    const json sites = params.value("sites", json::array());
+    if (sites.is_string()) {
+        if (sites.get<std::string>() != "all") {
+            throw std::runtime_error{"sites must be a list of names, \"all\" or []"};
+        }
+        live.named = (1u << Perf::SiteNames.size()) - 1;
+    } else if (sites.is_array()) {
+        live.named = 0;
+        for (const json& name : sites) {
+            live.named |= SiteBit(name.get<std::string>());
+        }
+    } else {
+        throw std::runtime_error{"sites must be a list of names, \"all\" or []"};
+    }
+    live.verify = params.value("verify", false);
+    return ApplyLiveParams(state, params, live);
+}
+
+/// {control, value}: inline_defer 0|1, uboreuse / frames_ahead / fence_batch / sync_submit
+/// 0|1|"default", backx.<piece> or backx (all pieces) "old"|"upstream", verify true|false.
+json PerfFlip(ToolState& state, const json& params) {
+    Perf::LiveState live = Perf::TargetLive();
+    const std::string control = params.at("control").get<std::string>();
+    const json& value = params.at("value");
+    const auto number = [&]() -> int {
+        if (value.is_string() && value.get<std::string>() == "default") {
+            return -1;
+        }
+        const int number = value.is_boolean() ? (value.get<bool>() ? 1 : 0) : value.get<int>();
+        if (number != 0 && number != 1) {
+            throw std::runtime_error{"value must be 0, 1 or \"default\""};
+        }
+        return number;
+    };
+    if (control == "inline_defer") {
+        const u32 bit = 1u << static_cast<u32>(Perf::Site::InlineDefer);
+        live.named = number() == 0 ? live.named | bit : live.named & ~bit;
+    } else if (control == "uboreuse") {
+        live.uboreuse = number();
+    } else if (control == "frames_ahead") {
+        live.frames_ahead = number();
+    } else if (control == "fence_batch") {
+        live.fence_batch = number();
+    } else if (control == "sync_submit") {
+        live.sync_submit = number();
+    } else if (control == "verify") {
+        live.verify = number() == 1;
+    } else if (control == "alias_sync_always") {
+        live.alias_sync = number(); // "default": The Duskbloods' images of at most 16x16
+    } else if (control == "dlss_tight") {
+        live.dlss_tight = number();
+    } else if (control == "dlss_hdr") {
+        live.dlss_hdr = number();
+    } else if (control == "dlss_auto_exposure") {
+        live.dlss_auto_exposure = number();
+    } else if (control == "dusk_dlss_m") {
+        live.dusk_dlss_m = number();
+    } else if (control == "rescale_pin") {
+        live.rescale_pin = number(); // "default": The Duskbloods only
+    } else if (control == "pin_main") {
+        live.pin_main = number(); // "default": on
+    } else if (control == "pin_strict") {
+        live.pin_strict = number(); // "default": on
+    } else if (control == "pin_blit") {
+        live.pin_blit = number(); // "default": on
+    } else if (control == "main_partner") {
+        live.main_partner = number(); // "default": on
+    } else if (control == "pass_timing") {
+        live.pass_timing = number(); // "default": The Duskbloods only
+    } else if (control == "dlss_preset") {
+        // "default" follows the setting; a letter (M, K, J, ...) or "nvidia" overrides it.
+        const std::string text = value.get<std::string>();
+        if (text == "default") {
+            live.dlss_preset = -1;
+        } else {
+            const std::string name = text == "nvidia" ? std::string{"NvidiaDefault"} : text;
+            const auto preset = Settings::ToEnum<Settings::NvidiaDlssPreset>(name);
+            if (Settings::CanonicalizeEnum(preset) != name) {
+                throw std::runtime_error{"dlss_preset values: default, nvidia, M, K, L, J, E, F"};
+            }
+            live.dlss_preset = static_cast<int>(preset);
+        }
+    } else if (const auto alias_it = std::ranges::find(Perf::AliasNames, control);
+               alias_it != Perf::AliasNames.end()) {
+        const u32 bit = 1u << static_cast<u32>(alias_it - Perf::AliasNames.begin());
+        live.alias = number() == 1 ? live.alias | bit : live.alias & ~bit;
+    } else if (control == "backx" || control.starts_with("backx.")) {
+        const std::string text = value.get<std::string>();
+        if (text != "old" && text != "upstream") {
+            throw std::runtime_error{"backx values are \"old\" or \"upstream\""};
+        }
+        u32 bits = (1u << VideoCommon::BackX::DuskPieceNames.size()) - 1;
+        if (control != "backx") {
+            const std::string_view piece = std::string_view{control}.substr(6);
+            const auto& names = VideoCommon::BackX::DuskPieceNames;
+            const auto it = std::ranges::find(names, piece);
+            if (it == names.end()) {
+                throw std::runtime_error{"unknown back piece \"" + std::string{piece} + "\""};
+            }
+            bits = 1u << static_cast<u32>(it - names.begin());
+        }
+        live.dusk_off = text == "old" ? live.dusk_off | bits : live.dusk_off & ~bits;
+    } else {
+        throw std::runtime_error{"unknown control \"" + control +
+                                 "\": inline_defer, uboreuse, frames_ahead, fence_batch, "
+                                 "sync_submit, verify, backx, backx.<piece>, alias_sync_always, "
+                                 "alias_full_resolve, alias_resync_upload, alias_diag, "
+                                 "dlss_tight, dlss_hdr, dlss_auto_exposure, dlss_preset, "
+                                 "dusk_dlss_m, rescale_pin, pin_main, pin_strict, "
+                                 "pin_blit, main_partner, pass_timing"};
+    }
+    return ApplyLiveParams(state, params, live);
+}
+
+/// The graphics draws of the next whole frame with their shaders and state; with save (default)
+/// also written as drawlist-<session>-<n>.json to the dump directory.
+json DrawList(ToolState& state, const json& params) {
+    if (!IsVulkan()) {
+        throw std::runtime_error{"draw_list needs the Vulkan renderer"};
+    }
+    const u64 id = ++state.draw_lists;
+    const int timeout = Param<int>(params, "timeout_s", 10, 1, 60);
+    VideoCore::Nx2Debug::RequestDrawList(id);
+    const auto draws = VideoCore::Nx2Debug::WaitDrawList(id, std::chrono::seconds{timeout});
+    if (!draws) {
+        VideoCore::Nx2Debug::CancelDrawList(id);
+        throw std::runtime_error{
+            fmt::format("no whole frame was presented within {} s (paused or loading?)", timeout)};
+    }
+    const auto hex = [](u64 value) { return fmt::format("{:016x}", value); };
+    json list = json::array();
+    size_t skipped = 0;
+    for (const auto& draw : *draws) {
+        skipped += draw.skipped ? 1 : 0;
+        json programs = json::array();
+        json hashes = json::array();
+        for (size_t stage = 0; stage < draw.programs.size(); ++stage) {
+            programs.push_back(HexAddress(draw.programs[stage]));
+            hashes.push_back(hex(draw.shader_hashes[stage]));
+        }
+        json targets = json::array();
+        for (u32 target = 0; target < (std::min)(draw.rt_count, 8U); ++target) {
+            targets.push_back({{"address", HexAddress(draw.rt[target])},
+                               {"format", fmt::format("{:#x}", draw.rt_format[target])}});
+        }
+        json streams = json::array();
+        for (size_t binding = 0; binding < draw.stream_address.size(); ++binding) {
+            if (draw.stream_address[binding] != 0) {
+                streams.push_back({{"binding", binding},
+                                   {"address", HexAddress(draw.stream_address[binding])},
+                                   {"stride", draw.stream_stride[binding]}});
+            }
+        }
+        json entry = {
+            {"index", draw.index},
+            {"topology", draw.topology},
+            {"indexed", draw.indexed},
+            {"indirect", draw.indirect},
+            {"skipped", draw.skipped},
+            {"count", draw.count},
+            {"first", draw.first},
+            {"instances", draw.instances},
+            {"vs", hex(draw.shader_hashes[1])},
+            {"ps", hex(draw.shader_hashes[5])},
+            {"vs_address", HexAddress(draw.programs[1])},
+            {"ps_address", HexAddress(draw.programs[5])},
+            {"programs", std::move(programs)},
+            {"shader_hashes", std::move(hashes)},
+            {"rt0", HexAddress(draw.rt[0])},
+            {"targets", std::move(targets)},
+            {"rt_size", {draw.rt_width, draw.rt_height}},
+            {"depth", {{"address", HexAddress(draw.zeta)},
+                       {"format", fmt::format("{:#x}", draw.zeta_format)},
+                       {"enabled", draw.zeta_enable},
+                       {"test", draw.depth_test},
+                       {"write", draw.depth_write},
+                       {"func", fmt::format("{:#x}", draw.depth_func)}}},
+            {"blend", {{"enable_mask", draw.blend_enable},
+                       {"per_target", draw.blend_per_target},
+                       {"rt0", draw.blend0}}},
+            {"color_mask0", fmt::format("{:#x}", draw.color_mask0)},
+            {"cull", {{"enabled", draw.cull}, {"face", fmt::format("{:#x}", draw.cull_face)}}},
+            {"line_width", draw.line_width},
+            {"viewport0", draw.viewport0},
+            {"streams", std::move(streams)},
+        };
+        if (draw.indexed) {
+            entry["index_buffer"] = {{"address", HexAddress(draw.index_address)},
+                                     {"format", draw.index_format}};
+        }
+        list.push_back(std::move(entry));
+    }
+    json result = {{"draws_total", draws->size()},
+                   {"skipped", skipped},
+                   {"topologies",
+                    "0 points, 1 lines, 2 line loop, 3 line strip, 4 triangles, 5 strip, 6 fan, "
+                    "7 quads, 10/11 line adjacency, 12/13 triangle adjacency, 14 patches"}};
+    if (params.value("save", true)) {
+        std::filesystem::create_directories(state.dump_directory);
+        const auto path =
+            state.dump_directory / fmt::format("drawlist-{}-{:03}.json", state.session, id);
+        std::ofstream file{path};
+        file << json{{"draws", list}}.dump(1);
+        if (!file) {
+            throw std::runtime_error{fmt::format("cannot write {}", path.generic_string())};
+        }
+        result["path"] = path.generic_string();
+    }
+    if (params.value("inline", true)) {
+        result["draws"] = std::move(list);
+    }
+    return result;
+}
+
+json TraceStatus(ToolState&, const json&) {
+    const auto status = VideoCommon::GpuTrace::GetRecorderStatus();
+    return {{"requested", status.requested},       {"recording", status.recording},
+            {"presents", status.presents},         {"presents_wanted", status.presents_wanted},
+            {"bytes_uncompressed", status.bytes},  {"path", status.path},
+            {"last_trace", status.last_trace},     {"last_error", status.last_error}};
+}
+
+json TraceRecord(ToolState& state, const json& params) {
+    VideoCommon::GpuTrace::RecordOptions options;
+    const double seconds = Param<double>(params, "seconds", 3.0, 0.1, 60.0);
+    options.presents = Param<u32>(params, "presents", static_cast<u32>(seconds * 60.0), 1, 3600);
+    if (params.contains("path")) {
+        options.path = params["path"].get<std::string>();
+    } else {
+        std::filesystem::create_directories(state.dump_directory);
+        options.path = state.dump_directory /
+                       fmt::format("trace-{}-{:03}.lxtrace", state.session, ++state.traces);
+    }
+    std::string error;
+    if (!VideoCommon::GpuTrace::RequestRecording(options, error)) {
+        throw std::runtime_error{error};
+    }
+    return TraceStatus(state, params);
+}
+
+json TraceStop(ToolState& state, const json& params) {
+    VideoCommon::GpuTrace::StopRecording();
+    return TraceStatus(state, params);
 }
 
 json SampleThreads(ToolState& state, const json& params) {
@@ -506,6 +1025,30 @@ json HostTiming(ToolState& state, const json& params) {
     return {{"previous", previous}, {"stats", stats.load()}};
 }
 
+json FrontWaitSpins(ToolState& state, const json& params) {
+    if (state.program_id != 0x0400D1D02399A000ULL) {
+        throw std::runtime_error{"The front wait comparison is available in The Duskbloods"};
+    }
+    using Split = VideoCommon::GpuSplit;
+    if (params.contains("spins")) {
+        const s64 spins = params.at("spins").get<s64>();
+        if (spins < 0 || static_cast<u64>(spins) > Split::DefaultFrontWaitSpins) {
+            throw std::runtime_error{"Front wait spins are outside the supported test range"};
+        }
+        Split::SetFrontWaitSpins(static_cast<u32>(spins));
+    }
+    return {{"spins", Split::FrontWaitSpins()}};
+}
+
+json RenderFollower(ToolState&, const json& params) {
+    auto& split = VideoCommon::GpuSplit::Get();
+    if (!split.RenderFollowerRunning()) {
+        throw std::runtime_error{"the GPU render follower is not running (EDEN_NX2_RENDER_FOLLOWER=1)"};
+    }
+    const bool previous = params.contains("on") ? split.SetRenderPosting(params.at("on").get<bool>())
+                                                : split.RenderPosting();
+    return {{"previous", previous}, {"on", split.RenderPosting()}};
+}
 json ReadMemory(ToolState& state, const json& params) {
     const u64 address = AddressParam(params, "address");
     const u64 size = ReadSize(params, address);
@@ -682,6 +1225,15 @@ json InputSequence(ToolState& state, const json& params, const ClientGone& clien
     return RunInput(state, steps, params, client_gone);
 }
 
+#ifdef DUSK_PROFILE_GENERATION
+json WritePgoProfile(ToolState& state, const json&) {
+    if (state.program_id != 0x0400D1D02399A000ULL || __llvm_profile_write_file() != 0) {
+        throw std::runtime_error{"Could not write the Duskbloods compiler profile"};
+    }
+    return {{"written", true}};
+}
+#endif
+
 Handlers MakeHandlers(const std::shared_ptr<ToolState>& state) {
     const auto handler = [&state](json (*tool)(ToolState&, const json&)) -> Handler {
         return [state, tool](const json& params, const ClientGone&) { return tool(*state, params); };
@@ -693,15 +1245,30 @@ Handlers MakeHandlers(const std::shared_ptr<ToolState>& state) {
     };
     return {
         {"status", handler(Status)},
+#ifdef DUSK_PROFILE_GENERATION
+        {"write_pgo_profile", handler(WritePgoProfile)},
+#endif
         {"frame_times", handler(FrameTimes)},
         {"screenshot", handler(Screenshot)},
         {"log_tail", handler(LogTail)},
         {"log_filter", handler(LogFilter)},
         {"capture_frame", handler(CaptureFrame)},
+        {"capture_bundle", handler(CaptureBundle)},
         {"reject_shaders", handler(RejectShaders)},
+        {"draw_skip", handler(DrawSkip)},
+        {"draw_list", handler(DrawList)},
+        {"perf_sites", handler(PerfSites)},
+        {"perf_slow", handler(PerfSlow)},
+        {"perf_flip", handler(PerfFlip)},
+        {"upscale_inputs", handler(UpscaleInputs)},
         {"sample", handler(SampleThreads)},
+        {"trace_record", handler(TraceRecord)},
+        {"trace_stop", handler(TraceStop)},
+        {"trace_status", handler(TraceStatus)},
         {"speed_limit", handler(SpeedLimit)},
         {"host_timing", handler(HostTiming)},
+        {"front_wait_spins", handler(FrontWaitSpins)},
+        {"render_follower", handler(RenderFollower)},
         {"read_memory", handler(ReadMemory)},
         {"search_memory", handler(SearchMemory)},
         {"read_gpu_memory", handler(ReadGpuMemory)},
@@ -929,23 +1496,14 @@ Service::Service(System& system, std::string title, u64 program_id, const Endpoi
                  std::string dump_directory)
     : state{std::make_shared<ToolState>(system, std::move(title), program_id,
                                         std::move(dump_directory))} {
-    VideoCore::Nx2Debug::BeginSession();
     Common::Log::SetRingCapacity(RING_LINES);
-    try {
-        server = std::make_unique<Server>(endpoint, MakeHandlers(state));
-    } catch (...) {
-        VideoCore::Nx2Debug::EndSession();
-        throw;
-    }
-    g_nx2_present_time_services.fetch_add(1, std::memory_order_relaxed);
+    server = std::make_unique<Server>(endpoint, MakeHandlers(state));
     LOG_INFO(Debug, "Debug server listening on {}:{}, dump dir {}", endpoint.host, server->Port(),
              state->dump_directory.generic_string());
 }
 
 Service::~Service() {
     state->stopping.store(true, std::memory_order_relaxed);
-    g_nx2_present_time_services.fetch_sub(1, std::memory_order_relaxed);
-    VideoCore::Nx2Debug::EndSession();
     server.reset();
 }
 

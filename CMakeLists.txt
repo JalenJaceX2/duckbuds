@@ -74,7 +74,11 @@ endif()
 # qt stuff
 option(ENABLE_QT "Enable the Qt frontend" ON)
 option(ENABLE_QT_TRANSLATION "Enable translations for the Qt frontend" OFF)
-option(ENABLE_UPDATE_CHECKER "Enable update checker (for Qt and Android)" OFF)
+set(DEFAULT_ENABLE_UPDATE_CHECKER OFF)
+if (WIN32 AND ENABLE_QT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/dist/dusk_version.txt")
+    set(DEFAULT_ENABLE_UPDATE_CHECKER ON)
+endif()
+option(ENABLE_UPDATE_CHECKER "Enable update checker (for Qt and Android)" ${DEFAULT_ENABLE_UPDATE_CHECKER})
 set(LICHII_BUILD_TAG "" CACHE STRING "Published build-N release tag; empty for local builds")
 set(LICHII_BUILD_PLATFORM "" CACHE STRING "Release asset platform and variant, such as linux-x86_64-pgo")
 cmake_dependent_option(LICHII_USE_QT_MULTIMEDIA "Use QtMultimedia for Camera"  OFF "NOT LICHII_USE_BUNDLED_QT" OFF)
@@ -118,7 +122,7 @@ endif()
 
 
 # Lossless Scaling frame generation. Only Android.
-option(ENABLE_LSFG "Enable frame generation (LSFG and FSR 3 Fluid Motion)" ON)
+option(ENABLE_LSFG "Enable frame generation (LSFG and Lichii Optical Flow)" ON)
 
 option(ENABLE_RESHADE "Enable ReShade FX post-processing effects" ON)
 
@@ -259,7 +263,12 @@ if (MSVC OR ANDROID)
     set(EXT_DEFAULT ON)
 endif()
 
-option(LICHII_USE_BUNDLED_SDL3 "Download bundled SDL3 build" ${EXT_DEFAULT})
+set(BUNDLED_SDL3_DEFAULT ${EXT_DEFAULT})
+if (WIN32)
+    set(BUNDLED_SDL3_DEFAULT ON)
+endif()
+
+option(LICHII_USE_BUNDLED_SDL3 "Download bundled SDL3 build" ${BUNDLED_SDL3_DEFAULT})
 
 # ffmpeg
 option(LICHII_USE_BUNDLED_FFMPEG "Download bundled FFmpeg" ${EXT_DEFAULT})
@@ -337,6 +346,15 @@ endif()
 if (ARCHITECTURE_arm64 AND (ANDROID OR LINUX))
     set(HAS_NCE 1)
     add_compile_definitions(HAS_NCE=1)
+endif()
+
+if (ARCHITECTURE_arm64 AND CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    set(HAS_HYPERVISOR 1)
+    add_compile_definitions(HAS_HYPERVISOR=1)
+endif()
+
+if ((HAS_NCE AND NOT ANDROID) OR HAS_HYPERVISOR)
+    add_compile_definitions(HAS_NATIVE_PAGE_PROTECTION=1)
 endif()
 
 if (LICHII_ROOM)

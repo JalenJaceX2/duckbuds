@@ -99,9 +99,8 @@ shutdown waits at most about 50 ms for a handler.
 
 Cost when unused: if `EDEN_NX2_DEBUG_SERVER` is unset, `MaybeStartService` returns at its first
 `getenv`. No thread, no socket, no log ring. The per-frame check is one relaxed atomic load,
-and each guest present checks one more relaxed flag: only a running server
-(`g_nx2_present_time_services`, counted by `Service`) makes it store a steady-clock timestamp in the 4096-entry ring
-`frame_times` reads. The runtime reject check in the lowering is one relaxed atomic load per lowered program. When the
+and each guest present stores a steady-clock timestamp in the 4096-entry ring that
+`frame_times` and the bug bundle read. The runtime reject check in the lowering is one relaxed atomic load per lowered program. When the
 server is on but idle, its thread sleeps in `epoll`/IOCP.
 
 ## Safety
@@ -114,8 +113,10 @@ server is on but idle, its thread sleeps in `epoll`/IOCP.
 - **Writes only under the dump directory.** `EDEN_NX2_DEBUG_DIR`, by default
   `<log dir>/debug-server`. Clients never send paths. The server names every file itself:
   `capture-<session>-<n>/`, `screenshot-<session>-<n>.png`.
-- **Nothing the server returns comes from game files, keys or firmware.** It returns rendered
-  pixels, log lines, frame-dump manifests and shader hashes, which the owner already sends today.
+- **Captures and memory reads can contain game data.** Frame captures, bug bundles and memory
+  reads can expose game code, shaders, textures, buffers and personal information. Do not publish
+  them or add them to the repository. Ask a maintainer for handling instructions before sharing
+  the minimum necessary material, and share only what you have permission to disclose.
   The memory tools read only the application's guest virtual memory and GPU virtual memory,
   through their page tables, and never write either. They cannot reach host memory, the key area
   or the file system: an address resolves only through a page the guest has mapped. The adapter's `capture_image` reads only PNGs inside
@@ -136,6 +137,7 @@ server is on but idle, its thread sleeps in `epoll`/IOCP.
 | `screenshot` | Owner takes and sends a screenshot | PNG of the next presented frame, as MCP image content | 1 |
 | `log_tail`, `log_filter` | Relaunch with a new filter, owner sends the log | Read new lines since the last call, change the filter live | 1 |
 | `capture_frame` | Relaunch with `EDEN_NX2_FRAME_DUMP`, owner touches `capture.now`, agent copies the dump | Capture the next frame now, sampled textures and bound buffers optional, get the manifest summary back; `capture_image` returns any pass PNG | 1 |
+| `capture_bundle` | Owner zips logs, settings and screenshots by hand | The Report a Bug bundle: logs, settings, screenshot, frame times and a frame capture with shaders, in one zip | 1 |
 | `reject_shaders` | Rebuild the env, relaunch, replay to the spot, once per bisection step | Reject or restore hashes live; bisection becomes a loop of reject, screenshot | 1 |
 | `pause`, `resume`, `step_frames` | Not possible | Freeze on the broken frame, capture it, step one present | 2 |
 | `input`, `input_sequence` (buttons, sticks, frame-timed sequences) | Owner plays to the spot | Agent walks to the spot itself and replays a repro (done) | 2 |
@@ -222,6 +224,20 @@ not list it.
 (`EDEN_NX2_HOSTTIMING_STATS`) on or off and returns the `previous` and current `stats` state.
 Read the lines with `log_tail` (`contains: "HostTiming wait"`).
 
+**`render_follower`** `{on?}`. With `EDEN_NX2_RENDER_FOLLOWER=1`, stops (`false`) or resumes
+(`true`) posting draws to GPURender, so one scene can be timed with and without it; the back
+records every draw itself while it is off. Returns the `previous` and current `on` state, and
+fails when the follower isn't running.
+
+**`capture_bundle`** `{description?, size_limit_mib?, timeout_s?}` (`index?` in the adapter). It
+writes the bug-report bundle that Help → Report a Bug writes ([bug-bundle.md](bug-bundle.md)):
+logs, system and settings, screenshot, the last 10 s of frame times, and the next frame captured
+with its shaders, SPIR-V and pipeline keys, zipped under `size_limit_mib` (default 19, 1 to 100)
+into `<log dir>/bug-reports`. It waits up to `timeout_s` (default 90) for the frame capture and
+returns `path`, `bytes`, `dropped`, `frame_error`, `manifest` (the bundle's `bundle.json`) and
+`index_command`. In the adapter, `index` runs `bundle_index.py` on the zip and returns its
+`index.html`.
+
 **`reject_shaders`** `{hashes?, reject?, timeout_s?}`. This is `EDEN_NX2_REJECT_HASH` at
 runtime: the same keys (native program key or shader hash) and the same effect. Pipeline
 invalidation turned out to be tractable:
@@ -249,6 +265,71 @@ invalidation turned out to be tractable:
 The tool waits until the rasterizer applies the change and reports `applied`. A bisection is a
 loop: reject half of the candidates, screenshot, compare. Today each step is a rebuild of the
 environment plus a relaunch plus a replay.
+
+**`draw_skip`** `{range?: [first, end], vs?: [hash], ps?: [hash], lines?, rt0?, spec?, timeout_s?}`
+replaces the draw filter; `{}` clears it. A graphics draw is skipped when its index in the frame
+(counted from 0 at each `TickFrame`, only draws that got a pipeline) is in `[first, end)`, its
+vertex or pixel shader hash (frame dump `shaders`, `ShaderHashes()[1]` and `[5]`) is listed, its
+topology is a line type (`lines`), or its colour target 0 is at `rt0`. Only the draw call is left
+out (`RasterizerVulkan::PrepareDraw`, right before `draw_func`): pipeline, bindings, render pass,
+dynamic state and queries are set up as usual, so later draws see the same state. The filter
+changes at a frame end, like `reject_shaders`. `spec` takes the `EDEN_NX2_DRAW_SKIP` text
+(`range=a-b;ps=<hash>,...;vs=...;lines=1;rt0=0x...`), which applies the same filter from boot.
+Draws through `DrawTexture`, clears and blits are not counted or skipped.
+
+**`draw_list`** `{save?, inline?, timeout_s?}` records the graphics draws of the next whole
+frame (frame end to frame end, at most 20000) right before each draw call, in the order and with
+the indices `draw_skip` uses: topology, indexed/indirect, count, first, instances, every stage's
+guest address and shader hash (`vs`, `ps` for the vertex and pixel ones), colour targets (address,
+format), render target size, depth target and test/write/func, blend enable mask and target 0's
+equation, colour mask, cull, line width, viewport 0, the first four vertex streams (address,
+stride) and the index buffer. Draws a filter skipped are listed with `skipped: true`. With `save`
+(default) the list also goes to `drawlist-<session>-<n>.json` in the dump directory. Read a draw's
+raw vertex or index data with `read_gpu_memory` at the stream address.
+
+### Live optimisation switches (implemented)
+
+Bisecting an optimisation inside one running session instead of one relaunch per guess. The state
+is `VideoCommon::Nx2Perf::LiveState` (`video_core/nx2_perf.h`): it starts from the switches
+(`EDEN_NX2_PERF_VERIFY`, `_PERF_SLOW`, `_INLINE_DEFER`, `_DUSK_BACKX(_PIECES)`, `_UBOREUSE`,
+`_FRAMES_AHEAD`, `_FENCE_BATCH`, `_SYNC_SUBMIT`); a change is queued and `RasterizerVulkan::TickFrame`
+applies it at the next frame end (log line `Nx2Perf live change #n at frame f`), then resets the
+uniform stream reuse slots; the thread-local storage binding memo keys on the change count. Every
+site reads the state with one relaxed atomic load where it decides, and each decision is per call:
+both paths of a site leave the same cache state (that is what `PERF_VERIFY` checks), so a flip is
+safe whichever thread is in the middle of a site. Each call waits (`timeout_s`, default 5) for the
+frame end and returns the applied state with `applied`, `frame` (rasterizer frame) and `presents`.
+
+**`perf_sites`** `{}` lists every site with `state` (`fast`/`slow`), `named`, `live` (all are) and
+a rough `cost` of its slow path, the Duskbloods back pieces (`old`/`upstream`), the other controls
+and what stays start-time only.
+
+**`perf_slow`** `{sites: [name, ...] | "all" | [], verify?: false}` replaces the slow set,
+`inline_defer` included (slow = immediate invalidation); `[]` is everything fast, the normal state.
+`verify: true` is `EDEN_NX2_PERF_VERIFY=1` (every site but `inline_defer`).
+`render_follower` switches between threads for eligible direct draws. It requires
+`EDEN_NX2_RENDER_FOLLOWER=1` at launch and host query reset support.
+`back_spin` compares the short and original GPU-back busy waits when launched with
+`EDEN_NX2_SHORT_BACK_SPIN=1`.
+
+**`perf_flip`** `{control, value}`: `inline_defer` 0 (immediate) | 1 (deferred, normal);
+`uboreuse`, `frames_ahead`, `fence_batch`, `sync_submit` 0 | 1 | `"default"` (the start switch);
+`backx` (all pieces) or `backx.<piece>` `"old"` | `"upstream"`; `verify` 0 | 1. `frames_ahead`
+acts from the next present, `fence_batch` from the next fence batch, `sync_submit` from the next
+GPFIFO submit (the guest thread waits up to 2 s for its own fence, as `EDEN_NX2_SYNC_SUBMIT=1`).
+`rescale_pin` 0 | 1 | `"default"` (The Duskbloods only): an image that keeps changing scale stays
+at 1x, with the targets bound with it (`EDEN_NX2_RESCALE_PIN`).
+
+**`upscale_inputs`** `{count?}` returns the last `count` (default 64, at most 256) temporal
+upscales the texture cache tried, oldest first: colour, depth and motion (address, guest size,
+`scaled`, `age` = upscales since it was last written), region, jitter, motion scale, `reset`,
+`outcome` (`ran` or why not) and `anomalies` (`stale`, `scale`, `region`, `not_run`). The log has
+one `Upscale inputs (last second):` line with the same counts.
+
+Start-time only: `state_blocks`' front half (the split front decides whether it sends register
+blocks when it starts; the back applying them one write at a time is live), `EDEN_NX2_SPLIT`, and
+every other switch. Read the frame rate after a flip with `status {fps_window_ms}` or
+`frame_times {seconds}`.
 
 ### Guest and GPU memory (implemented)
 
@@ -331,7 +412,10 @@ or setting, so it works with whatever the owner has mapped and leaves nothing be
 goes to player 1, or to the handheld controller when player 1 is not connected; the result names
 which. When no injector is installed, each getter costs one atomic load.
 
-Timing is by presents, not wall time. `RunInput` starts the script at `g_nx2_present_count + 1`,
+Timing is by presents, not wall time. Switch 1 advances the counter when a newly acquired,
+visible game buffer is composed; overlay-only updates and cached-buffer repeats do not count.
+Switch 2 advances it on vi2 present calls. Generated display frames do not count.
+`RunInput` starts the script at `g_nx2_present_count + 1`,
 the next present. The injector looks up the active step from the present count at every read
 (`InputAt`), so a step changes at the first npad update after its present: the npad updates
 every 1 ms (`src/hid_core/resource_manager.cpp:48`). A slow frame stretches the step in time but
@@ -375,7 +459,7 @@ Live switch classification, from the switches in `src/`:
 | Dumps | `SHADER_DUMP`, `VDEC_DUMP`, `TEXTURE_DUMP`, `PB_DUMP`, `MME_DUMP` | Yes, as on and off only, writing into a subdirectory of the debug dump directory. Clients never pass the path. |
 | Behaviour, cached | `REJECT`, `REJECT_HASH` (done), `EXPERIMENTAL_GEOMETRY`, `NO_MESH`, `NO_TENSOR`, `SKIP_VS`, `UNDEF_ZERO`, `FORCE_LOD0` | With invalidation. The first group changes lowering, so it needs the reject path above for every native program. `FORCE_LOD0` changes samplers, so it needs a sampler cache flush. |
 | Behaviour, A/B races | `PB_SNAPSHOT`, `FETCH_DRAIN`, `FLUSH_DRAWS`, `SYNC_SUBMIT`, `FENCE_FLUSH_US`, `IDLE_SPIN_US` | Probably, at a frame end. They change timing, not state, but the point of an A/B race test is a clean run, so a relaunch is often still the honest answer. |
-| Not live | `SPLIT` (thread topology set at boot, `gpu_split.cpp:89`), `CNTFRQ` (guest-visible clock rate, set in `Load`), `VRAM_LIMIT_MIB` (device creation), `SPARSE_*` and `PRIVATE_DEVICE_RANGES` (decided when memory is mapped), `EMPTY_SYSTEM_DATA`, `AUTO_STUB` (service setup), `MME_JIT` (compiled macros), `DLSS_REPLACEMENT` and `DLSS_PRESET` (pipelines and models built at first use), `FRAMES_AHEAD`, `SWAP_INTERVAL` and `VSYNC_HZ` (pacing state in `nx2_gsv.h`) | No. Changing them mid-run either has no effect or leaves state built under the old value. |
+| Not live | `SPLIT` (thread topology set at boot, `gpu_split.cpp:89`), `CNTFRQ` (guest-visible clock rate, set in `Load`), `VRAM_LIMIT_MIB` (device creation), `SPARSE_*` and `PRIVATE_DEVICE_RANGES` (decided when memory is mapped), `EMPTY_SYSTEM_DATA`, `AUTO_STUB` (service setup), `MME_JIT` (compiled macros), `DLSS_REPLACEMENT` and `DLSS_PRESET` (pipelines and models built at first use), `FRAMES_AHEAD`, `SWAP_INTERVAL` and `VSYNC_HZ` (pacing state in `nx2_gsv.h`), `EDEN_DKB_GPU_SITES` (read once at first use; the site query pool is made when the scheduler is built) | No. Changing them mid-run either has no effect or leaves state built under the old value. |
 
 ### Phase 3: memory, resources and timing (about 1 to 1.5 weeks)
 

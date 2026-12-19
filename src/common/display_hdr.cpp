@@ -7,6 +7,7 @@
 #include <condition_variable>
 
 #include "common/display_hdr.h"
+#include "common/thread.h"
 
 #ifdef _WIN32
 #include <cwchar>
@@ -110,24 +111,36 @@ void DisplayHdrMonitor::Watch(void* new_window) {
 }
 
 void DisplayHdrMonitor::Run(std::stop_token stop) {
-    Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+    Common::SetCurrentThreadName("DisplayHdrMon");
     std::mutex wait_mutex;
     std::condition_variable_any wake;
+    HWND last_window = nullptr;
+    HMONITOR last_monitor = nullptr;
+    u32 ticks_since_query = 5;
     while (!stop.stop_requested()) {
         {
             std::unique_lock lock{wait_mutex};
-            wake.wait_for(lock, stop, std::chrono::milliseconds{500}, [] { return false; });
+            wake.wait_for(lock, stop, std::chrono::seconds{2}, [] { return false; });
         }
         if (stop.stop_requested()) {
             break;
         }
-        if (!factory || !factory->IsCurrent()) {
-            factory.Reset();
-            if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
-                continue;
-            }
+        const HWND cur_window = static_cast<HWND>(window.load());
+        const HMONITOR cur_monitor =
+            cur_window != nullptr ? MonitorFromWindow(cur_window, MONITOR_DEFAULTTONULL) : nullptr;
+        if (cur_window == last_window && cur_monitor == last_monitor && ++ticks_since_query < 5) {
+            continue;
         }
-        Update(QueryDisplayHdr(factory.Get(), static_cast<HWND>(window.load())));
+        // A factory kept between reads outlived the module holding its vtable once emulation
+        // stopped, and IsCurrent crashed.
+        Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+            continue;
+        }
+        last_window = cur_window;
+        last_monitor = cur_monitor;
+        ticks_since_query = 0;
+        Update(QueryDisplayHdr(factory.Get(), cur_window));
     }
 }
 #else

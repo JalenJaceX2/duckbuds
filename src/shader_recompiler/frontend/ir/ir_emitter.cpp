@@ -332,6 +332,10 @@ U32 IREmitter::IsbeRead(const U32& address) {
     return Inst<U32>(Opcode::IsbeRead, address);
 }
 
+U32 IREmitter::IsbeReadOutput(const U32& address) {
+    return Inst<U32>(Opcode::IsbeReadOutput, address);
+}
+
 void IREmitter::IsbeWriteAttribute(const U32& address, const U32& value) {
     Inst(Opcode::IsbeWriteAttribute, address, value);
 }
@@ -1438,6 +1442,12 @@ U32U64 IREmitter::SharedAtomicExchange(const U32& pointer_offset, const U32U64& 
     default:
         ThrowInvalidType(pointer_offset.Type());
     }
+}
+
+/// Stores value in shared memory if the word there equals comparator; returns the old word.
+U32 IREmitter::SharedAtomicCompareExchange(const U32& pointer_offset, const U32& comparator,
+                                           const U32& value) {
+    return Inst<U32>(Opcode::SharedAtomicCompareExchange32, pointer_offset, comparator, value);
 }
 
 U32U64 IREmitter::GlobalAtomicIAdd(const U64& pointer_offset, const U32U64& value) {

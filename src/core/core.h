@@ -56,6 +56,7 @@ namespace Service {
 
 namespace Account {
 class ProfileManager;
+enum class ProfileStorage;
 } // namespace Account
 
 namespace AM {
@@ -118,12 +119,12 @@ class RenderdocAPI;
 
 namespace Core {
 
-/// Frames the guest has presented (Switch 2 vi2 present calls); input replay is locked to it.
+/// Guest frames (Switch 1 game composites or Switch 2 vi2 presents); input replay is locked to it.
 extern std::atomic<u64> g_nx2_present_count;
-/// Steady-clock time of each guest present, by present count; written only while the debug
-/// server runs (g_nx2_present_time_services: debug services alive), for its frame_times tool.
+/// Steady-clock time of each guest present, by present count, for the debug server's frame_times
+/// tool and bug reports.
 extern std::array<std::atomic<u64>, 4096> g_nx2_present_times_ns;
-extern std::atomic<u32> g_nx2_present_time_services;
+void RecordGuestPresent();
 
 class CpuManager;
 class Debugger;
@@ -161,6 +162,7 @@ public:
     using CurrentBuildProcessID = std::array<u8, 0x20>;
 
     explicit System();
+    explicit System(Service::Account::ProfileStorage profile_storage);
 
     ~System();
 
@@ -228,12 +230,21 @@ public:
                                           const std::string& filepath,
                                           Service::AM::FrontendAppletParameters& params);
 
+    /// Brings up the kernel, Host1x and the GPU without an application process, audio or
+    /// services, for a GPU trace replay (video_core/gpu_trace/replay.h). ShutdownMainProcess
+    /// tears it down.
+    [[nodiscard]] SystemResultStatus InitializeForGpuReplay(Frontend::EmuWindow& emu_window,
+                                                            u64 program_id);
+
     /**
      * Indicates if the emulated system is powered on (all subsystems initialized and able to run an
      * application).
      * @returns True if the emulated system is powered on, otherwise false.
      */
     [[nodiscard]] bool IsPoweredOn() const;
+#ifdef HAS_HYPERVISOR
+    [[nodiscard]] bool IsHypervisorAllowedForLoad() const;
+#endif
 
     /// Prepare the core emulation for a reschedule
     void PrepareReschedule(u32 core_index);
@@ -308,16 +319,24 @@ public:
     [[nodiscard]] const Kernel::KProcess* ApplicationProcess() const;
 
     /// Provides a reference to the core timing instance.
-    [[nodiscard]] Timing::CoreTiming& CoreTiming();
+    [[nodiscard]] Timing::CoreTiming& CoreTiming() {
+        return *m_core_timing_ptr;
+    }
 
     /// Provides a constant reference to the core timing instance.
-    [[nodiscard]] const Timing::CoreTiming& CoreTiming() const;
+    [[nodiscard]] const Timing::CoreTiming& CoreTiming() const {
+        return *m_core_timing_ptr;
+    }
 
     /// Provides a reference to the kernel instance.
-    [[nodiscard]] Kernel::KernelCore& Kernel();
+    [[nodiscard]] Kernel::KernelCore& Kernel() {
+        return *m_kernel_ptr;
+    }
 
     /// Provides a constant reference to the kernel instance.
-    [[nodiscard]] const Kernel::KernelCore& Kernel() const;
+    [[nodiscard]] const Kernel::KernelCore& Kernel() const {
+        return *m_kernel_ptr;
+    }
 
     /// Gets a mutable reference to the HID interface.
     [[nodiscard]] HID::HIDCore& HIDCore();
@@ -391,6 +410,7 @@ public:
 
     [[nodiscard]] Service::Account::ProfileManager& GetProfileManager();
     [[nodiscard]] const Service::Account::ProfileManager& GetProfileManager() const;
+    [[nodiscard]] std::shared_ptr<Service::Account::ProfileManager> GetScratchProfileManager() const;
 
     [[nodiscard]] Core::Debugger& GetDebugger();
     [[nodiscard]] const Core::Debugger& GetDebugger() const;
@@ -438,6 +458,17 @@ public:
      */
     void ExecuteProgram(std::size_t program_index);
 
+    struct NewSessionLaunch {
+        u64 program_id{};
+        std::vector<std::vector<u8>> preselected_user_parameters{};
+        std::function<void()> on_rejected{};
+    };
+    using LaunchInNewSessionCallback = std::function<void(NewSessionLaunch)>;
+    void RegisterLaunchInNewSessionCallback(LaunchInNewSessionCallback&& callback);
+
+    /// Queues a launch in the frontend. False when it has no handoff callback.
+    bool LaunchInNewSession(NewSessionLaunch launch);
+
     [[nodiscard]] std::vector<std::vector<u8>>& GetUserChannel();
     [[nodiscard]] std::vector<std::vector<u8>>& GetGeneralChannel();
     void PushGeneralChannelData(std::vector<u8>&& data);
@@ -466,6 +497,10 @@ public:
 
     struct Impl;
     std::unique_ptr<Impl> impl;
+
+private:
+    Kernel::KernelCore* m_kernel_ptr{};
+    Timing::CoreTiming* m_core_timing_ptr{};
 };
 
 } // namespace Core

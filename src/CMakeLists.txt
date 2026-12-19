@@ -170,9 +170,13 @@ else()
     if (NOT MSVC)
         add_compile_options(
             $<$<COMPILE_LANGUAGE:C,CXX>:-fwrapv>
-            $<$<COMPILE_LANGUAGE:C,CXX>:-pipe>
-            # Disable RTTI (C++ only)
-            $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>)
+            $<$<COMPILE_LANGUAGE:C,CXX>:-pipe>)
+        # Disable RTTI (C++ only), except on Apple: its libc++abi matches exception types by
+        # typeinfo address, and with -fno-rtti each TU gets a hidden copy of the std exception
+        # typeinfo, so catch (const std::logic_error&) misses what libc++ throws.
+        if (NOT APPLE)
+            add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>)
+        endif()
     endif()
 
     if (ENABLE_WERROR)
@@ -314,17 +318,36 @@ if (LICHII_FUZZERS)
     add_subdirectory(fuzz)
 endif()
 
+# Version resource for the programs in the Windows zips: antivirus heuristics count an unsigned
+# program without file metadata against it.
+function(lichii_add_version_info target description file_name)
+    if (NOT WIN32)
+        return()
+    endif()
+    if (LICHII_BUILD_TAG MATCHES "^build-([0-9]+)$")
+        set(LICHII_VERSION_NUMBER ${CMAKE_MATCH_1})
+        set(LICHII_VERSION_STRING ${LICHII_BUILD_TAG})
+    else()
+        set(LICHII_VERSION_NUMBER 0)
+        set(LICHII_VERSION_STRING "local build")
+    endif()
+    set(LICHII_FILE_DESCRIPTION ${description})
+    set(LICHII_FILE_NAME ${file_name})
+    set(rc ${CMAKE_CURRENT_BINARY_DIR}/${target}_version.rc)
+    configure_file(${PROJECT_SOURCE_DIR}/dist/version_info.rc.in ${rc} @ONLY)
+    target_sources(${target} PRIVATE ${rc})
+endfunction()
+
 if (LICHII_CMD)
     add_subdirectory(lichii_cmd)
     set_target_properties(lichii-cmd PROPERTIES OUTPUT_NAME "eden-cli")
+    lichii_add_version_info(lichii-cmd "Lichii command line" eden-cli.exe)
 endif()
 
 if (ENABLE_QT)
     add_subdirectory(qt_common)
     add_subdirectory(lichii)
-    if (WIN32 AND ENABLE_UPDATE_CHECKER)
-        add_subdirectory(updater)
-    endif()
+    lichii_add_version_info(lichii "Lichii" lichii.exe)
 endif()
 
 if (ENABLE_WEB_SERVICE)

@@ -27,12 +27,20 @@ struct DlssFiles {
     std::string interposer_version;
     std::string model_version;
     std::string app_model_version;
+    /// File names of the Streamline plugins DLSS needs (DlssPluginFiles) that are not in the
+    /// loader's folder.
+    std::vector<std::string> dlss_missing;
+    /// The loader and DLSS's Streamline plugins in its folder are not all from one release.
+    bool dlss_mixed{};
     /// File names of the Streamline plugins and NVIDIA files DLSS Frame Generation needs that
     /// are not in the loader's folder.
     std::vector<std::string> frame_gen_missing;
     /// The Streamline modules in the loader's folder (sl.*) are not all from one release.
     bool streamline_mixed{};
 };
+
+/// The Streamline plugins DLSS super resolution loads from the loader's folder.
+[[nodiscard]] std::span<const char* const> DlssPluginFiles();
 
 /// Everything DLSS Frame Generation loads from the loader's folder besides the loader itself.
 [[nodiscard]] std::span<const char* const> FrameGenFiles();
@@ -94,6 +102,17 @@ bool AttachDevice(VkInstance instance, VkPhysicalDevice physical, VkDevice devic
 
 /// Whether DLSS can run on the attached device.
 [[nodiscard]] bool IsDlssAvailable();
+
+/// DLSS was asked for when Streamline was last started: the nvidia_dlss setting or
+/// EDEN_NX2_DLSS_REPLACEMENT=dlss, and not EDEN_NX2_DLSS_REPLACEMENT=fsr.
+[[nodiscard]] bool Requested();
+
+/// DLSS rather than FSR 3.1 now: EDEN_NX2_DLSS_REPLACEMENT=dlss|fsr, else the nvidia_dlss setting
+/// (live, through Settings::RefreshNvidiaDlssRuntimeSettings).
+[[nodiscard]] bool DlssWanted();
+
+/// Warnings and errors Streamline has logged, for the DLSS stats line.
+[[nodiscard]] u64 LoggedProblems();
 
 /// DLSS Frame Generation is this session's frame generator: it was the frame generation type when
 /// the game started, the game hands it its inputs, DLSS-G, Reflex and PCL run on the attached

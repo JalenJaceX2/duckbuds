@@ -4,6 +4,8 @@
 // SPDX-FileCopyrightText: 2014 Dolphin Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <chrono>
 #include <fmt/ranges.h>
 #include <libusb.h>
 
@@ -156,7 +158,7 @@ void GCAdapter::UpdatePadType(std::size_t port, ControllerTypes pad_type) {
     pads[port].axis_origin = {};
     pads[port].reset_origin_counter = {};
     pads[port].enable_vibration = {};
-    pads[port].rumble_amplitude = {};
+    pads[port].rumble_on = false;
     pads[port].type = pad_type;
 }
 
@@ -217,11 +219,31 @@ void GCAdapter::UpdateStateAxes(std::size_t port, const AdapterPayload& adapter_
     }
 }
 
+void GCAdapter::OnBeginConfiguration() {
+    {
+        std::scoped_lock lock{scan_wake_mutex};
+        scan_requested = true;
+    }
+    scan_wake_cv.notify_one();
+}
+
 void GCAdapter::AdapterScanThread(std::stop_token stop_token) {
     Common::SetCurrentThreadName("ScanGCAdapter");
     usb_adapter_handle = nullptr;
     pads = {};
-    while (!Setup() && Common::StoppableTimedWait(stop_token, std::chrono::seconds{2})) {
+    // Back off exponentially when no GameCube adapter is attached (2s -> 10s) to avoid
+    // enumerating the host USB bus every 2 s during gameplay; configuration UI wakes immediately.
+    auto interval = std::chrono::seconds{2};
+    constexpr auto max_interval = std::chrono::seconds{10};
+    while (!stop_token.stop_requested() && !Setup()) {
+        std::unique_lock lock{scan_wake_mutex};
+        if (scan_wake_cv.wait_for(lock, stop_token, interval,
+                                  [this] { return scan_requested; })) {
+            scan_requested = false;
+            interval = std::chrono::seconds{2};
+        } else {
+            interval = (std::min)(interval * 2, max_interval);
+        }
     }
 }
 
@@ -329,11 +351,17 @@ bool GCAdapter::GetGCEndpoint(libusb_device* device) {
 
 Common::Input::DriverResult GCAdapter::SetVibration(
     const PadIdentifier& identifier, const Common::Input::VibrationStatus& vibration) {
+    // A GameCube controller's motor is either on or off, and it has to stay on for a while to spin
+    // up, so pulsing it at part duty to fake a weaker rumble is not felt. Ocarina of Time's HD
+    // rumble shows why: a wall bump reaches this driver as mean amplitudes of 0.042 decaying to
+    // 0.0014 over 0.2 s, then a 0.0002 tail. The old duty mapping gave it 0-1 of 8, and a 0.01
+    // cut-off ran the motor for only about 0.1 s in pieces; neither was felt on a Wii U adapter.
+    // Running it fully for the whole bump was. So rumble from 0.001 up runs the motor fully, as a
+    // GameCube game would, and the tail below that stops it.
+    constexpr f32 MinRumbleAmplitude = 0.001f;
     const auto mean_amplitude = (vibration.low_amplitude + vibration.high_amplitude) * 0.5f;
-    const auto processed_amplitude =
-        static_cast<u8>((mean_amplitude + std::pow(mean_amplitude, 0.3f)) * 0.5f * 0x8);
 
-    pads[identifier.port].rumble_amplitude = processed_amplitude;
+    pads[identifier.port].rumble_on = mean_amplitude >= MinRumbleAmplitude;
 
     if (!rumble_enabled) {
         return Common::Input::DriverResult::Disabled;
@@ -346,15 +374,8 @@ bool GCAdapter::IsVibrationEnabled([[maybe_unused]] const PadIdentifier& identif
 }
 
 void GCAdapter::UpdateVibrations() {
-    // Use 8 states to keep the switching between on/off fast enough for
-    // a human to feel different vibration strength
-    // More states == more rumble strengths == slower update time
-    constexpr u8 vibration_states = 8;
-
-    vibration_counter = (vibration_counter + 1) % vibration_states;
-
     for (GCController& pad : pads) {
-        const bool vibrate = pad.rumble_amplitude > vibration_counter;
+        const bool vibrate = pad.rumble_on;
         vibration_changed |= vibrate != pad.enable_vibration;
         pad.enable_vibration = vibrate;
     }

@@ -92,13 +92,14 @@ public:
         u32 rip;
         u32 resume_rip;
         u32 callback;
-        u32 inst_name : 31;
+        u32 inst_name : 23;
+        u32 fault_count : 8;
         u32 recompile : 1;
         IR::LocationDescriptor location;
     };
     std::optional<DoNotFastmemMarker> ShouldFastmem(A32EmitContext& ctx, IR::Inst* inst) const;
     void AddFastmemPatch(CodePtr location, CodePtr resume_location, void (*callback)(), const DoNotFastmemMarker& marker, bool recompile);
-    FakeCall FastmemCallback(u64 rip);
+    std::optional<FakeCall> FastmemCallback(u64 rip);
 
     // Memory access helpers
     void EmitCheckMemoryAbort(A32EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);
@@ -135,6 +136,15 @@ public:
     ::Common::unordered_map<std::tuple<bool, size_t, int, int>, void (*)()> read_fallbacks;
     ::Common::unordered_map<std::tuple<bool, size_t, int, int>, void (*)()> write_fallbacks;
     ::Common::unordered_map<std::tuple<bool, size_t, int, int>, void (*)()> exclusive_write_fallbacks;
+    void (*GetReadFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))() {
+        return read_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)];
+    }
+    void (*GetWriteFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))() {
+        return write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)];
+    }
+    void (*GetExclusiveWriteFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))() {
+        return exclusive_write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)];
+    }
     ::Common::unordered_set<DoNotFastmemMarker> do_not_fastmem;
     boost::container::stable_vector<Xbyak::Label> shared_labels;
     void (*memory_read_128)() = nullptr;   // Dummy

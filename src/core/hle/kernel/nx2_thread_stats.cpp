@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -11,8 +12,10 @@
 #include <fmt/format.h>
 #include "common/cpu_features.h"
 #include "common/logging.h"
+#include "core/arm/debug.h"
 #include "core/hardware_properties.h"
 #include "core/hle/kernel/k_process.h"
+#include "core/hle/kernel/k_light_lock.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/nx2_thread_stats.h"
 
@@ -21,7 +24,8 @@ namespace Kernel::Nx2ThreadStats {
 namespace {
 
 constexpr u64 ReportSeconds = 10;
-constexpr size_t ReportThreads = 8;
+constexpr size_t ReportThreads = 28;
+constexpr size_t TrackedSvcs = 144;
 
 // A thread's totals: guest counter ticks, except the counts and HeldNs.
 enum ThreadField : size_t {
@@ -54,6 +58,8 @@ enum CoreField : size_t {
     BlockLookups,
     BlocksCompiled,
     CacheClears,
+    FastmemFaults,
+    FastmemRecompiles,
     ExitCounts,
     HintCounts = ExitCounts + Exits,
     CoreFields = HintCounts + Hints,
@@ -80,6 +86,7 @@ struct Counters {
     std::atomic<u8> wait_kind{};
     std::atomic<u32> svc{}; ///< The thread's last SVC: what it waits in
     Totals<ThreadFields> totals{};
+    Totals<TrackedSvcs> svc_counts{};
 };
 
 namespace {
@@ -87,6 +94,7 @@ namespace {
 struct Entry {
     std::unique_ptr<Counters> counters;
     Snapshot<ThreadFields> previous{};
+    Snapshot<TrackedSvcs> previous_svcs{};
 };
 
 std::mutex g_registry_mutex;
@@ -171,14 +179,16 @@ void Report(u64 now) {
     struct Row {
         const Counters* counters;
         Snapshot<ThreadFields> delta;
+        Snapshot<TrackedSvcs> svc_delta;
     };
     std::vector<Row> rows;
     {
         std::scoped_lock lk{g_registry_mutex};
         for (auto& entry : g_registry) {
             const auto delta = Delta(entry.counters->totals, entry.previous);
+            const auto svc_delta = Delta(entry.counters->svc_counts, entry.previous_svcs);
             if (delta[OnCore] != 0 || delta[Jit] != 0) {
-                rows.push_back({entry.counters.get(), delta});
+                rows.push_back({entry.counters.get(), delta, svc_delta});
             }
         }
     }
@@ -189,7 +199,7 @@ void Report(u64 now) {
              seconds, presents, rows.size());
     for (size_t i = 0; i < rows.size(); ++i) {
         const auto& d = rows[i].delta;
-        if (i >= ReportThreads && d[Presents] == 0) {
+        if (i >= ReportThreads && d[Presents] == 0 && ms(d[OnCore]) < 0.15) {
             continue;
         }
         const Counters& c = *rows[i].counters;
@@ -207,6 +217,22 @@ void Report(u64 now) {
             waits += fmt::format(", {} {:.2f} in {:.1f}", WaitNames[kind],
                                  ms(d[WaitTicks + kind]), per_frame(d[WaitCounts + kind]));
         }
+        std::string top_svcs;
+        if (d[Svcs] != 0) {
+            std::vector<std::pair<u64, u32>> svcs;
+            for (u32 id = 0; id < TrackedSvcs; ++id) {
+                if (rows[i].svc_delta[id] != 0) {
+                    svcs.emplace_back(rows[i].svc_delta[id], id);
+                }
+            }
+            std::sort(svcs.begin(), svcs.end(),
+                      [](const auto& a, const auto& b) { return a.first > b.first; });
+            top_svcs = " [SVCs:";
+            for (size_t k = 0; k < std::min<size_t>(svcs.size(), 6); ++k) {
+                top_svcs += fmt::format(" {:#x}={:.1f}", svcs[k].second, per_frame(svcs[k].first));
+            }
+            top_svcs += "]";
+        }
         const std::string presenter =
             d[Presents] != 0 ? fmt::format(" (presents {:.2f} a frame)", per_frame(d[Presents]))
                              : std::string{};
@@ -214,11 +240,11 @@ void Report(u64 now) {
                  "  t{}{} {} prio {} mask {:#x}: on core {:.2f} (JIT {:.2f}: game code {:.2f}, "
                  "counter polling {:.2f} of it {:.2f} tight, hint spin {:.2f}, cached memory {:.2f} "
                  "in {:.1f} calls with read-back {:.2f} in {:.1f}; outside the JIT {:.2f} with "
-                 "{:.1f} SVCs), ready {:.2f}, waiting {:.2f} ({})",
+                 "{:.1f} SVCs{}), ready {:.2f}, waiting {:.2f} ({})",
                  c.thread_id, presenter, c.process, c.priority.load(std::memory_order_relaxed),
                  c.affinity, ms(d[OnCore]), ms(d[Jit]), ms(game), ms(d[Poll]), ms(d[TightPoll]),
                  ms(d[HintSpin]), ms(d[Memory]), per_frame(d[MemoryCalls]), ms(d[ReadBack]),
-                 per_frame(d[ReadBacks]), ms(outside), per_frame(d[Svcs]), ms(d[Ready]),
+                 per_frame(d[ReadBacks]), ms(outside), per_frame(d[Svcs]), top_svcs, ms(d[Ready]),
                  ms(waited), waits);
     }
 
@@ -247,8 +273,16 @@ void Report(u64 now) {
                  per_second(d[Reads]), per_second(d[PollReads]), per_second(d[HintCounts]),
                  per_second(d[HintCounts + 1]), per_second(d[HintCounts + 2]),
                  per_second(d[HintCounts + 3]), per_second(d[HintCounts + 4]));
+#if defined(ARCHITECTURE_x86_64)
+        LOG_INFO(Kernel, "Guest core {} x64 fastmem over {:.1f} s: {} handled faults, {} invalidation requests",
+                 core, seconds, d[FastmemFaults], d[FastmemRecompiles]);
+#endif
     }
 }
+
+constexpr u32 StackDumps = 12;
+std::atomic<u32> g_stack_dumps_left{StackDumps};
+std::atomic<bool> g_stack_dump_due{false};
 
 void MaybeReport(u64 now) {
     std::unique_lock lk{g_report_mutex, std::try_to_lock};
@@ -257,6 +291,9 @@ void MaybeReport(u64 now) {
     }
     if (g_next_report.load(std::memory_order_relaxed) != 0) {
         Report(now);
+        if (g_stacks && g_stack_dumps_left.load(std::memory_order_relaxed) != 0) {
+            g_stack_dump_due.store(true, std::memory_order_relaxed);
+        }
     }
     g_window_ticks = now;
     g_window_ns = SteadyNs();
@@ -267,8 +304,49 @@ void MaybeReport(u64 now) {
 
 } // Anonymous namespace
 
+bool TakeStackDump() {
+    return g_stack_dump_due.load(std::memory_order_relaxed) &&
+           g_stack_dump_due.exchange(false, std::memory_order_relaxed);
+}
+
+void DumpStacks(KernelCore& kernel, KProcess* process) {
+    if (!process->IsApplication()) {
+        g_stack_dump_due.store(true, std::memory_order_relaxed);
+        return;
+    }
+    g_stack_dumps_left.fetch_sub(1, std::memory_order_relaxed);
+    std::vector<const KThread*> threads;
+    {
+        KScopedLightLock lk{process->GetListLock()};
+        for (KThread& thread : process->GetThreadList()) {
+            if (thread.Open(kernel)) {
+                threads.push_back(&thread);
+            }
+        }
+    }
+    const auto backtraces = Core::GetBacktraces(process, threads);
+    LOG_INFO(Kernel, "Guest thread stacks, {} threads:", threads.size());
+    for (size_t i = 0; i < threads.size(); ++i) {
+        const KThread* const thread = threads[i];
+        std::string frames;
+        for (size_t f = 0; f < backtraces[i].size() && f < 16; ++f) {
+            const auto& entry = backtraces[i][f];
+            fmt::format_to(std::back_inserter(frames), "{}{}+{:#x}{}{}", f == 0 ? "" : " <- ",
+                           entry.module, entry.offset, entry.name.empty() ? "" : " ",
+                           entry.name.substr(0, 80));
+        }
+        LOG_INFO(Kernel, "  t{} '{}' prio {} {}: {}", thread->GetThreadId(),
+                 Core::GetThreadName(thread).value_or(""), thread->GetPriority(),
+                 Core::GetThreadState(thread), frames);
+    }
+    for (const KThread* const thread : threads) {
+        const_cast<KThread*>(thread)->Close(kernel);
+    }
+}
+
 void EndRun(KThread* thread, size_t core, u64 start, u64 end, Exit exit, u32 svc,
-            u64 block_lookups, u64 blocks_compiled, u64 cache_clears) {
+            u64 block_lookups, u64 blocks_compiled, u64 cache_clears, u64 fastmem_faults,
+            u64 fastmem_recompiles) {
     const RunTally& run = t_run;
     const u64 ticks = end - start;
     if (core < g_cores.size()) {
@@ -285,6 +363,8 @@ void EndRun(KThread* thread, size_t core, u64 start, u64 end, Exit exit, u32 svc
         c[BlockLookups].store(block_lookups, std::memory_order_relaxed);
         c[BlocksCompiled].store(blocks_compiled, std::memory_order_relaxed);
         c[CacheClears].store(cache_clears, std::memory_order_relaxed);
+        c[FastmemFaults].store(fastmem_faults, std::memory_order_relaxed);
+        c[FastmemRecompiles].store(fastmem_recompiles, std::memory_order_relaxed);
     }
     // Only the core that runs a thread writes these.
     if (Counters* counters = Get(thread)) {
@@ -299,6 +379,9 @@ void EndRun(KThread* thread, size_t core, u64 start, u64 end, Exit exit, u32 svc
         Add(t[ReadBacks], run.read_backs);
         if (exit == Exit::Svc) {
             Add(t[Svcs], 1);
+            if (svc < TrackedSvcs) {
+                Add(counters->svc_counts[svc], 1);
+            }
             counters->svc.store(svc, std::memory_order_relaxed);
         }
     }

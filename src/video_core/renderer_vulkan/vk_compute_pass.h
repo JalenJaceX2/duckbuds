@@ -40,7 +40,8 @@ public:
                          vk::Span<VkDescriptorUpdateTemplateEntry> templates,
                          const DescriptorBankInfo& bank_info,
                          vk::Span<VkPushConstantRange> push_constants, std::span<const u32> code,
-                         std::optional<u32> optional_subgroup_size = std::nullopt);
+                         std::optional<u32> optional_subgroup_size = std::nullopt,
+                         bool allow_push_descriptor = false);
     ~ComputePass();
 
 protected:
@@ -50,6 +51,7 @@ protected:
     vk::Pipeline pipeline;
     vk::DescriptorSetLayout descriptor_set_layout;
     DescriptorAllocator descriptor_allocator;
+    bool uses_push_descriptor{false};
 
 private:
     vk::ShaderModule module;
@@ -85,22 +87,6 @@ public:
 private:
     Scheduler& scheduler;
     StagingBufferPool& staging_buffer_pool;
-    ComputePassDescriptorQueue& compute_pass_descriptor_queue;
-};
-
-/// The dispatch arguments of a kept command list's grid words (nx2_list_grid.h).
-class ListGridArgumentsPass final : public ComputePass {
-public:
-    explicit ListGridArgumentsPass(const Device& device_, Scheduler& scheduler_,
-                                   DescriptorPool& descriptor_pool_,
-                                   ComputePassDescriptorQueue& compute_pass_descriptor_queue_);
-
-    /// Writes the arguments of the three words at word `words` of `buffer` (`size` bytes) to
-    /// word `arguments`, after the transfer that wrote the words (verify mode reads them back).
-    void Convert(VkBuffer buffer, VkDeviceSize size, u32 words, u32 arguments);
-
-private:
-    Scheduler& scheduler;
     ComputePassDescriptorQueue& compute_pass_descriptor_queue;
 };
 
@@ -210,6 +196,17 @@ private:
     Scheduler& scheduler;
     ComputePassDescriptorQueue& compute_pass_descriptor_queue;
 };
+
+/// Decodes the ASTC array `info` in `map` into `decode` (RGBA8 with `batch` layers, one storage
+/// view per level) and encodes it into `output`, `batch` layers at a time. Each level's blocks
+/// start at `level_offsets` and take `layer_bytes` a layer. The last batch's decode submits.
+void TranscodeAstcBatches(ASTCDecoderPass& decoder, BcEncoderPass& encoder,
+                          const VideoCommon::ImageInfo& info, size_t guest_size_bytes,
+                          const StagingBufferRef& map,
+                          std::span<const VideoCommon::SwizzleParameters> swizzles, VkImage decode,
+                          std::span<const vk::ImageView> level_views, u32 batch, bool bc3,
+                          VkBuffer output, VkDeviceSize output_offset, VkDeviceSize output_size,
+                          std::span<const u64> level_offsets, std::span<const u64> layer_bytes);
 
 class BlockLinearUnswizzle3DPass final : public ComputePass {
 public:

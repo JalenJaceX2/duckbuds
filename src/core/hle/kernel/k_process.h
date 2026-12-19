@@ -17,6 +17,7 @@
 #include "core/hle/kernel/k_handle_table.h"
 #include "core/hle/kernel/k_page_table_manager.h"
 #include "core/hle/kernel/k_process_page_table.h"
+#include "core/hle/kernel/k_spin_lock.h"
 #include "core/hle/kernel/k_system_resource.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/k_thread_local_page.h"
@@ -114,12 +115,20 @@ private:
     size_t m_main_thread_stack_size{};
     size_t m_max_process_memory{};
     size_t m_memory_release_hint{};
-    s64 m_schedule_count{};
+    std::atomic<s64> m_schedule_count{};
     u64 m_program_id{};
     u64 m_process_id{};
 
-    std::atomic<s64> m_cpu_time{};
+    struct CacheAlignedAtomicS64 {
+        std::atomic<s64> value{0};
+        std::array<u8, 64 - sizeof(std::atomic<s64>)> pad{};
+    };
+    static_assert(sizeof(CacheAlignedAtomicS64) == 64);
+
+    std::array<CacheAlignedAtomicS64, Core::Hardware::NUM_CPU_CORES> m_cpu_time{};
     std::atomic_bool m_mkw_dynamic_fps_patch_applied{};
+    std::atomic_bool m_frame_rate_unlocked{};
+    std::atomic<u64> m_mkw_frame_mode_address{};
     std::atomic<u64> m_frame_interval_address{};
     std::atomic<u64> m_frame_interval_source_address{};
     std::atomic<s64> m_num_process_switches{};
@@ -134,6 +143,16 @@ private:
     u32 m_version{};
 
     std::atomic<u16> m_num_running_threads{};
+
+    struct AtomicRoRange {
+        std::atomic<u64> begin{0};
+        std::atomic<u64> end{0};
+    };
+    static constexpr size_t MaxRoRanges = 32;
+    KSpinLock m_ro_ranges_write_lock{};
+    std::atomic<u32> m_ro_ranges_seq{0};
+    std::atomic<u32> m_ro_ranges_count{0};
+    std::array<AtomicRoRange, MaxRoRanges> m_ro_ranges{};
 
     bool m_is_signaled : 1 = false;
     bool m_is_initialized : 1 = false;
@@ -174,7 +193,7 @@ public:
                       KMemoryManager::Pool pool, bool immortal);
     Result Initialize(KernelCore& kernel, const Svc::CreateProcessParameter& params, std::span<const u32> user_caps,
                       KResourceLimit* res_limit, KMemoryManager::Pool pool,
-                      KProcessAddress aslr_space_start);
+                      KProcessAddress aslr_space_start, u64 switch2_program_id = 0);
     void Exit(KernelCore& kernel);
 
     const char* GetName() const {
@@ -191,6 +210,25 @@ public:
 
     void SetMkwDynamicFpsPatchApplied(bool applied) {
         m_mkw_dynamic_fps_patch_applied.store(applied, std::memory_order_relaxed);
+    }
+
+    /// A built-in patch lets the game run faster than its console frame rate
+    /// (PatchManager::PatchNSO): the host's display may start its frames (nx2:vi2).
+    bool IsFrameRateUnlocked() const {
+        return m_frame_rate_unlocked.load(std::memory_order_relaxed);
+    }
+
+    void SetFrameRateUnlocked(bool unlocked) {
+        m_frame_rate_unlocked.store(unlocked, std::memory_order_relaxed);
+    }
+
+    /// Mario Kart World's frame mode word that the 60 FPS mode switches (loader/nso.cpp), or 0.
+    u64 GetMkwFrameModeAddress() const {
+        return m_mkw_frame_mode_address.load(std::memory_order_relaxed);
+    }
+
+    void SetMkwFrameModeAddress(u64 address) {
+        m_mkw_frame_mode_address.store(address, std::memory_order_relaxed);
     }
 
     /// Hyrule Warriors' frame interval global (see nx2_frame_interval.h), or 0 when not found.
@@ -278,6 +316,11 @@ public:
     bool IsSwitch2() const {
         return m_is_switch2;
     }
+#ifdef HAS_NCE
+    bool UsesNativeExecution() const {
+        return m_page_table.GetBasePageTable().UsesNativeExecution();
+    }
+#endif
 
     bool IsDefaultApplicationSystemResource() const {
         return m_is_default_application_system_resource;
@@ -393,18 +436,26 @@ public:
         return m_exception_thread;
     }
 
-    void AddCpuTime(s64 diff) {
-        m_cpu_time += diff;
+    void AddCpuTime(s32 core_id, s64 diff) {
+        auto& slot = m_cpu_time[static_cast<size_t>(core_id)].value;
+        slot.store(slot.load(std::memory_order_relaxed) + diff, std::memory_order_relaxed);
     }
-    s64 GetCpuTime() {
-        return m_cpu_time.load();
+    void AddCpuTime(s64 diff) {
+        m_cpu_time[0].value.fetch_add(diff, std::memory_order_relaxed);
+    }
+    s64 GetCpuTime() const {
+        s64 total = 0;
+        for (const auto& entry : m_cpu_time) {
+            total += entry.value.load(std::memory_order_relaxed);
+        }
+        return total;
     }
 
     s64 GetScheduledCount() const {
-        return m_schedule_count;
+        return m_schedule_count.load(std::memory_order_relaxed);
     }
     void IncrementScheduledCount() {
-        ++m_schedule_count;
+        m_schedule_count.fetch_add(1, std::memory_order_relaxed);
     }
 
     void IncrementRunningThreadCount(KernelCore& kernel);
@@ -508,6 +559,18 @@ public:
         return m_cond_var.Signal(cv_key, count);
     }
 
+    bool SignalConditionVariableInJit(KernelCore& kernel, uintptr_t cv_key, int32_t count,
+                                      bool& out_needs_resched) {
+        return m_cond_var.SignalInJit(kernel, cv_key, count, out_needs_resched);
+    }
+
+    bool SignalConditionVariableInJit(KernelCore& kernel, KThread* cur_thread,
+                                      KScheduler* cur_scheduler, uintptr_t cv_key, int32_t count,
+                                      bool& out_needs_resched) {
+        return m_cond_var.SignalInJit(kernel, cur_thread, cur_scheduler, cv_key, count,
+                                      out_needs_resched);
+    }
+
     Result WaitConditionVariable(KProcessAddress address, uintptr_t cv_key, u32 tag, s64 ns) {
         R_RETURN(m_cond_var.Wait(address, cv_key, tag, ns));
     }
@@ -534,6 +597,39 @@ public:
         return m_arm_interfaces[core_index].get();
     }
 
+    /// Lock-free query for strictly immutable non-writable code/rodata segments (.text / .rodata).
+    /// Safe to call from JIT compile threads without locks.
+    [[nodiscard]] bool IsReadOnlyCodeAddress(u64 vaddr) const noexcept {
+        for (;;) {
+            const u32 seq1 = m_ro_ranges_seq.load(std::memory_order_acquire);
+            if ((seq1 & 1U) != 0) [[unlikely]] {
+                continue;
+            }
+            const u32 count = m_ro_ranges_count.load(std::memory_order_relaxed);
+            bool found = false;
+            for (u32 i = 0; i < count; ++i) {
+                const u64 begin = m_ro_ranges[i].begin.load(std::memory_order_relaxed);
+                if (vaddr < begin) {
+                    break;
+                }
+                const u64 end = m_ro_ranges[i].end.load(std::memory_order_relaxed);
+                if (vaddr < end) {
+                    found = true;
+                    break;
+                }
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const u32 seq2 = m_ro_ranges_seq.load(std::memory_order_relaxed);
+            if (seq1 == seq2) [[likely]] {
+                return found;
+            }
+        }
+    }
+
+    void RegisterReadOnlyCodeRange(u64 addr, u64 size) noexcept;
+    bool InvalidateReadOnlyCodeRange(u64 addr, u64 size) noexcept;
+    void ClearReadOnlyCodeRanges() noexcept;
+
 public:
     // Attempts to insert a watchpoint into a free slot. Returns false if none are available.
     bool InsertWatchpoint(KernelCore& kernel, KProcessAddress addr, u64 size, DebugWatchpointType type);
@@ -551,6 +647,10 @@ public:
     void LoadModule(KernelCore& kernel, CodeSet code_set, KProcessAddress base_addr);
 
     void InitializeInterfaces(KernelCore& kernel);
+
+#ifdef HAS_HYPERVISOR
+    void ReleaseHypervisor();
+#endif
 
     Core::Memory::Memory& GetMemory() {
         return m_memory;

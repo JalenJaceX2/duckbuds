@@ -16,18 +16,23 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 #include <vector>
 #include <queue>
 
 #include "common/common_types.h"
 #include "common/logging.h"
 #include "common/settings.h"
+#include "common/spin_recursive_mutex.h"
 #include "common/thread.h"
 #include "video_core/delayed_destruction_ring.h"
 #include "video_core/gpu.h"
+#include "video_core/gpu_split.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/host1x/syncpoint_manager.h"
+#include "video_core/nx2_async_readback.h"
 #include "video_core/nx2_fast_draw.h"
+#include "video_core/nx2_perf.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/rasterizer_interface.h"
 
@@ -54,16 +59,27 @@ class FenceManager {
     static constexpr bool can_async_check = Traits::HAS_ASYNC_CHECK;
 
 public:
+    /// EDEN_NX2_RENDER_POST_FENCE: GPURender plays a fence the back posted, whose buffer half the
+    /// back found empty: the commit leaves the back's buffer cache alone.
+    bool skip_buffer_half{};
+
     /// Notify the fence manager about a new frame
     void TickFrame() {
-        std::unique_lock lock(ring_guard);
-        delayed_destruction_ring.Tick();
+        if constexpr (!std::is_trivially_destructible_v<TFence>) {
+            std::unique_lock lock(ring_guard);
+            delayed_destruction_ring.Tick();
+        }
     }
 
     // Unlike other fences, this one doesn't
     void SignalOrdering() {
         if constexpr (!can_async_check) {
             TryReleasePendingFences<false>();
+        }
+        if constexpr (requires { buffer_cache.MayHaveUncommittedGpuWrites(); }) {
+            if (!buffer_cache.MayHaveUncommittedGpuWrites()) [[likely]] {
+                return;
+            }
         }
         std::scoped_lock lock{buffer_cache.mutex};
         buffer_cache.AccumulateFlushes();
@@ -80,6 +96,8 @@ public:
         // and the fencing thread crashed walking it. Its own lock, held for no callbacks.
         std::scoped_lock lock{uncommitted_guard};
         uncommitted_operations.emplace_back(std::move(func));
+        has_uncommitted_ops.store(true, std::memory_order_release);
+        HoldUncommitted();
     }
 
     void SignalFence(std::function<void()>&& func) {
@@ -88,11 +106,11 @@ public:
         // fence runs its operation at once, before the host GPU has run the work the report
         // follows, and Ocarina of Time then reads a wrong report (white flashes on leaves and walls
         // at low GPU accuracy).
-        const bool delay_fence = VideoCore::g_signaling_query_report_fence ||
-                                 (Settings::IsGPUFenceBehaviorDefault()
-                                      ? Settings::IsGPULevelHigh()
-                                      : Settings::IsGPUFenceBehaviorBalanced() ||
-                                            Settings::IsGPUFenceBehaviorAccurate());
+        const bool accurate_fence = Settings::IsGPUFenceBehaviorDefault()
+                                        ? Settings::IsGPULevelHigh()
+                                        : Settings::IsGPUFenceBehaviorBalanced() ||
+                                              Settings::IsGPUFenceBehaviorAccurate();
+        const bool delay_fence = VideoCore::g_signaling_query_report_fence || accurate_fence;
         if constexpr (!can_async_check) {
             TryReleasePendingFences<false>();
         }
@@ -109,7 +127,7 @@ public:
         skipped_fences = 0;
         should_flush |= query_cache.HasUncommittedFlushes();
         query_cache.CommitAsyncFlushes();
-        TFence new_fence = CreateFence(!should_flush);
+        TFence new_fence = CreateFence(!should_flush && !delay_fence);
         if constexpr (can_async_check) {
             guard.lock();
         }
@@ -117,8 +135,10 @@ public:
             std::scoped_lock lock{uncommitted_guard};
             if (delay_fence) {
                 uncommitted_operations.emplace_back(std::move(func));
+                HoldUncommitted();
             }
             pending_operations.emplace_back(std::move(uncommitted_operations));
+            pending_holds.emplace_back(std::move(uncommitted_hold));
             if (!spare_operations.empty()) {
                 uncommitted_operations = std::move(spare_operations.back());
                 spare_operations.pop_back();
@@ -126,6 +146,7 @@ public:
                 uncommitted_operations = OperationList{}; // moved-from: make it empty explicitly
                 uncommitted_operations.reserve(64);
             }
+            has_uncommitted_ops.store(false, std::memory_order_release);
         }
         pending_flushes.push_back(committed_flushes);
         QueueFence(new_fence);
@@ -133,8 +154,14 @@ public:
             func();
         }
         fences.push(std::move(new_fence));
-        if (should_flush) {
-            rasterizer.FlushCommands();
+        if constexpr (can_async_check) {
+            if (should_flush) {
+                rasterizer.FlushCommands();
+            }
+        } else {
+            if (should_flush || delay_fence) {
+                rasterizer.FlushCommands();
+            }
         }
         if constexpr (can_async_check) {
             // The fencing thread waits for the host GPU while it has fences: it needs waking (a
@@ -145,7 +172,14 @@ public:
                 cv.notify_all();
             }
         }
-        if (delay_fence) {
+        // Only force an immediate deferred-work submit when the user explicitly selected
+        // Balanced/Accurate/High fence behavior. For fence-flagged query reports at Low/Default
+        // accuracy, the report callback still waits for this fence on GPUFencingThread (preserving
+        // host-GPU completion ordering), while DeferFlush() batches submissions cleanly without
+        // tearing active render passes on every payload release (~12k submits/s -> ~1.3k/s).
+        // If GPUFencingThread catches up to an unsubmitted tick, InnerFence::Wait() requests the
+        // back thread's idle hook to submit it immediately.
+        if (accurate_fence) {
             SubmitDeferredWork();
         }
         rasterizer.InvalidateGPUCache();
@@ -162,6 +196,13 @@ public:
         syncpoint_manager.IncrementGuest(value);
         std::function<void()> func([this, value] { syncpoint_manager.IncrementHost(value); });
         SignalFence(std::move(func));
+    }
+
+    /// Tests only: runs on the fencing thread, with guard held, each time it found no fences and
+    /// is about to sleep.
+    void SetFenceThreadSleepHookForTest(std::function<void()> hook) {
+        std::scoped_lock lock{guard};
+        fence_thread_sleep_hook = std::move(hook);
     }
 
     void WaitPendingFences([[maybe_unused]] bool force) {
@@ -204,7 +245,31 @@ protected:
 
     virtual ~FenceManager() {
         if constexpr (can_async_check) {
-            fence_thread.request_stop();
+            if (fence_thread.joinable()) {
+                // Too late to be safe: the derived destructor has run, and IsFenceSignaled and
+                // WaitFence are pure again.
+                LOG_ERROR(HW_GPU, "The fencing thread outlived the derived fence manager's "
+                                  "destructor, which must call StopFenceThread first");
+            }
+        }
+        StopFenceThread();
+    }
+
+    /// Stops and joins the fencing thread; later calls do nothing. A derived class must call it
+    /// first in its destructor: the thread calls IsFenceSignaled and WaitFence while it releases
+    /// fences, and once the derived destructor has run they are this class's pure functions.
+    void StopFenceThread() {
+        if constexpr (can_async_check) {
+            if (!fence_thread.joinable()) {
+                return;
+            }
+            {
+                // Under guard, as the fencing thread reads it before it sleeps: requested between
+                // that read and the sleep, the stop and its notify were lost, and the join never
+                // returned (closing a game, and once in a while the split_fence_wait test).
+                std::scoped_lock lock{guard};
+                fence_thread.request_stop();
+            }
             cv.notify_all();
             fence_thread.join();
         }
@@ -230,6 +295,14 @@ protected:
     TQueryCache& query_cache;
 
 private:
+    static bool IsFenceStubbed(const TFence& fence) noexcept {
+        if constexpr (requires { fence.IsStubbed(); }) {
+            return fence.IsStubbed();
+        } else {
+            return fence->IsStubbed();
+        }
+    }
+
     template <bool force_wait>
     void TryReleasePendingFences() {
         while (!fences.empty()) {
@@ -246,10 +319,13 @@ private:
             pending_flushes.pop_front();
             auto operations = std::move(pending_operations.front());
             pending_operations.pop_front();
+            auto hold = std::move(pending_holds.front());
+            pending_holds.pop_front();
             for (auto& operation : operations) {
                 operation();
             }
-            {
+            hold.Release();
+            if constexpr (!std::is_trivially_destructible_v<TFence>) {
                 std::unique_lock lock(ring_guard);
                 delayed_destruction_ring.Push(std::move(current_fence));
             }
@@ -267,44 +343,66 @@ private:
         // lock is taken once per burst instead of once per fence (the GPU thread, which holds
         // them for nearly every command, spun, slept and woke this thread for each one).
         // EDEN_NX2_FENCE_BATCH=0: one fence at a time (for comparisons).
-        static const size_t MaxBatch = [] {
+        // The debug server's perf_flip fence_batch overrides it from the next batch on.
+        static const bool start_batch = [] {
             const char* value = std::getenv("EDEN_NX2_FENCE_BATCH");
-            return value != nullptr && value[0] == '0' ? size_t{1} : size_t{64};
+            return !(value != nullptr && value[0] == '0');
         }();
+        static constexpr size_t MaxBatchSize = 64;
+        const auto max_batch = [] {
+            return VideoCommon::Nx2Perf::LiveOr(VideoCommon::Nx2Perf::g_fence_batch, start_batch)
+                       ? MaxBatchSize
+                       : size_t{1};
+        };
         struct Released {
             TFence fence;
             OperationList operations;
+            VideoCommon::GpuSplit::FencedHold hold;
             u8 flushes;
         };
         std::vector<Released> batch;
-        batch.reserve(MaxBatch);
+        batch.reserve(MaxBatchSize);
         const auto take_front = [&] {
             batch.push_back({std::move(fences.front()), std::move(pending_operations.front()),
-                             pending_flushes.front()});
+                             std::move(pending_holds.front()), pending_flushes.front()});
             fences.pop();
             pending_operations.pop_front();
+            pending_holds.pop_front();
             pending_flushes.pop_front();
         };
         while (!stop_token.stop_requested()) {
+            const size_t batch_limit = max_batch();
+            bool need_wait = false;
             {
                 std::unique_lock lock(guard);
-                cv.wait(lock, [&] {
+                const auto can_release = [&] {
                     fence_thread_waiting = !stop_token.stop_requested() && fences.empty();
+                    if (fence_thread_waiting && fence_thread_sleep_hook) {
+                        fence_thread_sleep_hook();
+                    }
                     return !fence_thread_waiting;
-                });
+                };
+                if (fence_thread_sleep_hook) {
+                    if (!cv.wait_for(lock, std::chrono::seconds{10}, can_release)) {
+                        continue;
+                    }
+                } else {
+                    cv.wait(lock, can_release);
+                }
                 fence_thread_waiting = false;
                 if (stop_token.stop_requested()) [[unlikely]] {
                     return;
                 }
                 take_front();
+                need_wait = !IsFenceStubbed(batch.front().fence);
             }
-            if (!batch.front().fence->IsStubbed()) {
+            if (need_wait) {
                 WaitFence(batch.front().fence);
             }
-            {
+            if (batch.size() < batch_limit) {
                 std::unique_lock lock(guard);
-                while (batch.size() < MaxBatch && !fences.empty() &&
-                       (fences.front()->IsStubbed() || IsFenceSignaled(fences.front()))) {
+                while (batch.size() < batch_limit && !fences.empty() &&
+                       (IsFenceStubbed(fences.front()) || IsFenceSignaled(fences.front()))) {
                     take_front();
                 }
             }
@@ -317,6 +415,7 @@ private:
                 texture_pops += (released.flushes & TextureFlushes) != 0 ? 1 : 0;
                 buffer_pops += (released.flushes & BufferFlushes) != 0 ? 1 : 0;
             }
+            VideoCore::AsyncReadback::t_finished_reads_only = true;
             if (texture_pops != 0) {
                 std::scoped_lock lock{texture_cache.mutex};
                 for (size_t i = 0; i < texture_pops; ++i) {
@@ -329,18 +428,22 @@ private:
                     buffer_cache.PopAsyncFlushes();
                 }
             }
+            VideoCore::AsyncReadback::t_finished_reads_only = false;
             // Queries and operations keep their per-fence order.
+            bool any_reusable_ops = false;
             for (Released& released : batch) {
                 query_cache.PopAsyncFlushes();
                 for (auto& operation : released.operations) {
                     operation();
                 }
+                released.hold.Release();
                 released.operations.clear();
+                any_reusable_ops |= released.operations.capacity() != 0;
             }
             if (!batch.empty()) {
                 VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Fence);
             }
-            {
+            if (any_reusable_ops) {
                 std::scoped_lock lock{uncommitted_guard};
                 for (Released& released : batch) {
                     if (spare_operations.size() < MaxSpareOperationLists &&
@@ -349,7 +452,7 @@ private:
                     }
                 }
             }
-            {
+            if constexpr (!std::is_trivially_destructible_v<TFence>) {
                 std::unique_lock lock(ring_guard);
                 for (Released& released : batch) {
                     delayed_destruction_ring.Push(std::move(released.fence));
@@ -360,9 +463,17 @@ private:
     }
 
     bool ShouldWait() const {
-        std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
+        Common::OrderedDualLock lock{buffer_cache.mutex, texture_cache.mutex};
         return texture_cache.ShouldWaitAsyncFlushes() || buffer_cache.ShouldWaitAsyncFlushes() ||
                query_cache.ShouldWaitAsyncFlushes();
+    }
+
+    /// With uncommitted_guard held, after an operation was queued: the first one the back queues
+    /// holds its entry until the list ran. The ones after it are of the same or later entries.
+    void HoldUncommitted() {
+        if (!uncommitted_hold) {
+            uncommitted_hold = VideoCommon::GpuSplit::Get().TrackFencedWrite();
+        }
     }
 
     static constexpr u8 TextureFlushes = 1;
@@ -395,7 +506,11 @@ private:
     /// waited for it).
     CacheFlushes CommitCacheFlushes() {
         CacheFlushes flushes{};
-        {
+        bool check_textures = true;
+        if constexpr (requires { texture_cache.MayHaveAsyncFlushWork(); }) {
+            check_textures = texture_cache.MayHaveAsyncFlushWork();
+        }
+        if (check_textures) {
             std::scoped_lock lock{texture_cache.mutex};
             flushes.should_flush = texture_cache.HasUncommittedFlushes();
             if (texture_cache.HasAsyncFlushWork()) {
@@ -403,7 +518,13 @@ private:
                 flushes.committed |= TextureFlushes;
             }
         }
-        {
+        bool check_buffers = !skip_buffer_half;
+        if (check_buffers) {
+            if constexpr (requires { buffer_cache.MayHaveUncommittedFlushes(); }) {
+                check_buffers = buffer_cache.MayHaveUncommittedFlushes();
+            }
+        }
+        if (check_buffers) {
             std::scoped_lock lock{buffer_cache.mutex};
             if (buffer_cache.HasUncommittedFlushes()) {
                 buffer_cache.CommitAsyncFlushes();
@@ -434,6 +555,8 @@ private:
                 reason = 2;
             } else if (query_cache.HasPendingFenceWork()) {
                 reason = 3;
+            } else if (!has_uncommitted_ops.load(std::memory_order_acquire)) {
+                reason = 5;
             } else {
                 std::scoped_lock lock{uncommitted_guard};
                 reason = uncommitted_operations.empty() ? 5 : 4;
@@ -463,7 +586,7 @@ private:
             if (skipped_fences >= 64 || query_cache.HasPendingFenceWork()) {
                 return false;
             }
-            {
+            if (has_uncommitted_ops.load(std::memory_order_acquire)) {
                 std::scoped_lock lock{uncommitted_guard};
                 if (!uncommitted_operations.empty()) {
                     return false;
@@ -482,6 +605,11 @@ private:
     using OperationList = std::vector<std::function<void()>>;
     OperationList uncommitted_operations;
     std::deque<OperationList> pending_operations;
+    /// The split back's hold on the entries whose operations uncommitted_operations queued (with
+    /// uncommitted_guard), and the same for each list of pending_operations: the front counts
+    /// their semaphore writes in memory once the list ran (GpuSplit::TrackFencedWrite).
+    VideoCommon::GpuSplit::FencedHold uncommitted_hold;
+    std::deque<VideoCommon::GpuSplit::FencedHold> pending_holds;
     /// Lists the fencing thread ran, kept with their capacity for the next fences (a list grew
     /// from 64 operations at most fences: ~30 a fence at Ocarina of Time's water, in bursts).
     std::vector<OperationList> spare_operations; ///< Guarded by uncommitted_guard
@@ -491,8 +619,10 @@ private:
     std::mutex guard;
     std::mutex ring_guard;
     std::mutex uncommitted_guard; ///< Guards uncommitted_operations
+    std::atomic<bool> has_uncommitted_ops{false};
     std::condition_variable cv;
     bool fence_thread_waiting{}; ///< The fencing thread waits on cv for fences (guarded by guard)
+    std::function<void()> fence_thread_sleep_hook; ///< Tests only (guarded by guard)
 
     std::jthread fence_thread;
 

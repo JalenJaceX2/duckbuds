@@ -10,8 +10,10 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <type_traits>
@@ -20,8 +22,9 @@
 
 #include "common/thread_worker.h"
 #include "shader_recompiler/shader_info.h"
-#include "video_core/evicted_pointer_slots.h"
+#include "video_core/buffer_cache/command_arena.h"
 #include "video_core/engines/maxwell_3d.h"
+#include "video_core/evicted_pointer_slots.h"
 #include "video_core/renderer_vulkan/fixed_pipeline_state.h"
 #include "video_core/renderer_vulkan/pipeline_build.h"
 #include "video_core/renderer_vulkan/pipeline_helper.h"
@@ -42,9 +45,32 @@ struct GraphicsPipelineCacheKey {
     std::array<u64, 6> unique_hashes;
     FixedPipelineState state;
 
+    // A cheap rejection test only. Next still checks the complete key on every hit.
+    [[nodiscard]] u64 TransitionTag() const noexcept {
+        return unique_hashes[1] ^ (unique_hashes[5] * 0x9e3779b97f4a7c15ULL) ^
+               (u64{state.raw1} << 32) ^ state.raw2;
+    }
+
     size_t Hash() const noexcept;
 
-    bool operator==(const GraphicsPipelineCacheKey& rhs) const noexcept;
+    [[nodiscard]] bool operator==(const GraphicsPipelineCacheKey& rhs) const noexcept {
+        if (unique_hashes[5] != rhs.unique_hashes[5] || unique_hashes[1] != rhs.unique_hashes[1] ||
+            state.raw1 != rhs.state.raw1 || state.raw2 != rhs.state.raw2 ||
+            unique_hashes != rhs.unique_hashes) {
+            return false;
+        }
+        const auto* const lhs_bytes = reinterpret_cast<const char*>(&state);
+        const auto* const rhs_bytes = reinterpret_cast<const char*>(&rhs.state);
+        if (!state.xfb_enabled && state.dynamic_vertex_input) [[likely]] {
+            if (state.extended_dynamic_state_3_blend) [[likely]] {
+                return std::memcmp(lhs_bytes, rhs_bytes,
+                                   offsetof(FixedPipelineState, attachments)) == 0;
+            }
+            return std::memcmp(lhs_bytes, rhs_bytes,
+                               offsetof(FixedPipelineState, attributes)) == 0;
+        }
+        return std::memcmp(lhs_bytes, rhs_bytes, state.Size()) == 0;
+    }
 
     bool operator!=(const GraphicsPipelineCacheKey& rhs) const noexcept {
         return !operator==(rhs);
@@ -95,8 +121,11 @@ inline bool DrawReuseProbeEnabled() {
 struct MeshEmulationSetup {
     std::vector<u32> vertex_spirv;
     u32 output_binding{};
-    u32 block_words{};    ///< output words per mesh workgroup
-    u32 max_primitives{}; ///< triangles per mesh workgroup
+    u32 block_words{};          ///< output words per mesh workgroup
+    u32 max_primitives{};       ///< primitives per mesh workgroup
+    u32 primitive_vertices{3};  ///< vertices per primitive: 1 points, 2 lines, 3 triangles
+    /// Generic location carrying the mesh program's PrimitiveId to the pixel program, ~0 if none
+    u32 primitive_id_location{~0U};
     // With a task program (stage 0, the mesh program at mesh_stage): its payload buffer and the
     // distribution pass's offsets and arguments (Shader::RuntimeInfo), and that pass's shader.
     bool has_task{};
@@ -136,6 +165,7 @@ public:
         const Device& device, DescriptorPool& descriptor_pool,
         GuestDescriptorQueue& guest_descriptor_queue,
         DescriptorBufferRing& descriptor_buffer_ring, const PipelineBuildQueue& build_queue,
+        Common::ThreadWorker* fragment_workers,
         PipelineStatistics* pipeline_statistics, RenderPassCache& render_pass_cache,
         const GraphicsPipelineCacheKey& key, std::array<std::vector<u32>, NUM_STAGES> stages,
         const std::array<const Shader::Info*, NUM_STAGES>& infos,
@@ -150,6 +180,13 @@ public:
     u64 DynamicAttributeTypes() const noexcept { return key.state.attribute_types; }
     const std::array<u64, 6>& ShaderHashes() const noexcept {
         return key.unique_hashes;
+    }
+    const GraphicsPipelineCacheKey& Key() const noexcept {
+        return key;
+    }
+    /// Each stage's SPIR-V (zstd), kept once the pipeline is built; empty for absent stages.
+    const std::array<std::vector<u8>, NUM_STAGES>& KeptSpirv() const noexcept {
+        return kept_spirv;
     }
 
     struct SampledImage {
@@ -171,6 +208,13 @@ public:
 
     bool SupportsAlphaToOne() const noexcept {
         return fragment_has_color0_output;
+    }
+
+    /// The vertex shader is the last pre-rasterization stage and puts every vertex on the far
+    /// plane, and depth bias enable is a dynamic state. Without a dynamic depth clamp enable the
+    /// pipeline clamps depth.
+    bool OnFarPlane() const noexcept {
+        return on_far_plane;
     }
 
     /// Color components of a render target the fragment shader writes, as VkColorComponentFlags
@@ -202,9 +246,10 @@ public:
         return mesh_emulation ? u64{mesh_emulation->block_words} * 4 : 0;
     }
 
-    /// Vertices of the emulation's triangle list for one mesh workgroup.
+    /// Vertices of the emulation's point, line or triangle list for one mesh workgroup.
     [[nodiscard]] u32 MeshEmulationVerticesPerGroup() const noexcept {
-        return mesh_emulation ? mesh_emulation->max_primitives * 3 : 0;
+        return mesh_emulation ? mesh_emulation->max_primitives * mesh_emulation->primitive_vertices
+                              : 0;
     }
 
     /// The emulation's setup (output layout), or null.
@@ -252,17 +297,115 @@ public:
 
     void AddTransition(GraphicsPipeline* transition);
 
-    bool Configure(bool is_indexed) {
-        return configure_func(this, is_indexed);
+    struct PreparedBinding {
+        std::array<u32, Shader::Backend::SPIRV::NUM_TEXTURE_AND_IMAGE_SCALING_WORDS> rescaling{};
+        RenderAreaPushConstant render_area{};
+        std::shared_ptr<const std::vector<DescriptorUpdateEntry>> descriptors{};
+        VkDeviceSize descriptor_buffer_offset{};
+        u32 descriptor_buffer_chunk{};
+        std::optional<f32> down_factor{};
+        bool is_rescaling{};
+        std::optional<bool> bind_pipeline{};
+    };
+
+    struct PendingDescriptorBind {
+        enum class Kind : u8 {
+            None = 0,
+            DescriptorBuffer = 1,
+            PushDescriptor = 2,
+        };
+
+        VkPipeline pipeline{VK_NULL_HANDLE};
+        /// Bound only when the epoch changed before the draw (pipeline may be null then).
+        VkPipeline replay_pipeline{VK_NULL_HANDLE};
+        const DescriptorBufferRing* descriptor_buffer_ring{};
+        VkPipelineLayout layout{};
+        VkDescriptorUpdateTemplate update_template{};
+        union {
+            VkDeviceSize offset{};
+            const void* descriptor_data;
+        };
+        std::array<u32, Shader::Backend::SPIRV::NUM_TEXTURE_AND_IMAGE_SCALING_WORDS>
+            rescaling_words{};
+        std::array<f32, 4> render_area_words{};
+        VkShaderStageFlags push_stages{};
+        f32 scale_down_factor{1.0f};
+        u64 epoch{};
+        u32 descriptor_buffer_chunk{};
+        Kind kind{Kind::None};
+        bool has_rescaling_words{false};
+        bool has_scale_down{false};
+        bool has_render_area{false};
+        /// layout, push_stages, rescaling_words and scale_down_factor are valid even when the
+        /// has_* flags are false: a stale-epoch replay pushes them again.
+        bool has_replay_push{false};
+
+        [[nodiscard]] bool HasPushConstants() const noexcept {
+            return has_rescaling_words || has_scale_down || has_render_area;
+        }
+        [[nodiscard]] explicit operator bool() const noexcept {
+            return kind != Kind::None || pipeline != VK_NULL_HANDLE || HasPushConstants();
+        }
+    };
+    static_assert(std::is_trivially_destructible_v<PendingDescriptorBind>);
+
+    void RecordPreparedBinding(const PreparedBinding& binding,
+                               PendingDescriptorBind* pending_bind = nullptr);
+
+    /// EDEN_NX2_RENDER_UNLEND: the back's half of an unlent draw, by value.
+    struct BackHalf {
+        /// Not value-initialized: the small vectors' inline storage stays untouched.
+        BackHalf() {}
+
+        /// Texture and image handles as read from memory, in descriptor order.
+        boost::container::small_vector<u32, 32> handles;
+        /// Buffer descriptor entries, stage by stage.
+        boost::container::small_vector<DescriptorUpdateEntry, 32> entries;
+        std::array<u16, NUM_STAGES> stage_entries{};
+        /// The buffer commands, played on GPURender as the draw's stamp.
+        VideoCommon::CommandArena commands;
+        u64 stamp{};
+    };
+    /// Per stage, the constant buffers the back reads handles and storage buffer descriptors
+    /// from (all of them where a handle is computed at draw time).
+    [[nodiscard]] const std::array<u32, NUM_STAGES>& HandleConstBuffers() const noexcept {
+        return handle_cbufs;
+    }
+    /// Whether the pipeline's draws can go unlent: built, no texture or image buffers. Task and
+    /// mesh pipelines need EDEN_NX2_RENDER_UNLEND_MESH and native mesh shaders (the rasterizer).
+    [[nodiscard]] bool CanUnlend() const noexcept {
+        return !unlend_texel_buffers && IsBuilt() && !Failed();
+    }
+    /// The back: the buffer bindings and the handle values, from the engine set by SetEngine.
+    void ConfigureBack(bool is_indexed, BackHalf& half, GuestDescriptorQueue& capture);
+    /// GPURender: the images, the descriptors and the binding, from `view`.
+    bool ConfigureRender(const BackHalf& half, const Tegra::Engines::Maxwell3D& view);
+
+    bool Configure(bool is_indexed, std::optional<PreparedBinding>* deferred = nullptr,
+                   PendingDescriptorBind* pending_bind = nullptr) {
+        return configure_func(this, is_indexed, deferred, pending_bind);
     }
 
     [[nodiscard]] GraphicsPipeline* Next(const GraphicsPipelineCacheKey& current_key) noexcept {
-        if (key == current_key) {
+        const u64 ps_hash = current_key.unique_hashes[5];
+        const u64 vs_hash = current_key.unique_hashes[1];
+        const u32 raw1 = current_key.state.raw1;
+        const u32 raw2 = current_key.state.raw2;
+        if (key.unique_hashes[5] == ps_hash && key.unique_hashes[1] == vs_hash &&
+            key.state.raw1 == raw1 && key.state.raw2 == raw2 && key == current_key) {
             return this;
         }
-        const auto it{std::find(transition_keys.begin(), transition_keys.end(), current_key)};
-        return it != transition_keys.end() ? transitions[std::distance(transition_keys.begin(), it)]
-                                           : nullptr;
+        const u64 tag = current_key.TransitionTag();
+        for (auto& next : hot_transitions) {
+            if (next.tag == tag && next.pipeline->key == current_key) {
+                GraphicsPipeline* const found = next.pipeline;
+                if (&next != hot_transitions.data()) {
+                    std::swap(hot_transitions.front(), next);
+                }
+                return found;
+            }
+        }
+        return nullptr;
     }
 
     /// The frame the pipeline cache last handed this pipeline out (evicts long unused ones).
@@ -296,8 +439,7 @@ public:
 
     /// Forgets the transitions, which may point to pipelines the cache evicted.
     void ClearTransitions() noexcept {
-        transition_keys.clear();
-        transitions.clear();
+        hot_transitions.clear();
     }
 
     [[nodiscard]] bool WritesStorage() const noexcept {
@@ -374,7 +516,8 @@ public:
     /// the constant buffers again) and records the draw's descriptors with the image views,
     /// samplers and texture buffers the last captured Configure resolved. False when the draw
     /// can't be recorded, as for Configure.
-    bool ConfigureDelta(bool is_indexed);
+    bool ConfigureDelta(bool is_indexed, std::optional<PreparedBinding>* deferred = nullptr,
+                        PendingDescriptorBind* pending_bind = nullptr);
 
     /// The next Configure keeps the views and samplers it resolves for delta draws. With
     /// `verify`, it first compares them with the ones kept before; DeltaMismatch reports it.
@@ -390,9 +533,19 @@ public:
     /// ConfigureDelta prepares none, Configure does.
     [[nodiscard]] bool DeltaImagesChange() const noexcept;
 
+    /// Whether the last captured delta draw saved raw constant-buffer texture handle words, and
+    /// whether rebound handle constant buffers in `binds` still hold those exact words.
+    [[nodiscard]] bool HasDeltaHandleWords() const noexcept {
+        return delta_handle_words_valid;
+    }
+    [[nodiscard]] bool ReboundHandleWordsMatch(const std::array<u32, NUM_STAGES>& binds) const;
+
     template <typename Spec>
     static auto MakeConfigureSpecFunc() {
-        return [](GraphicsPipeline* pl, bool is_indexed) { return pl->ConfigureImpl<Spec>(is_indexed); };
+        return [](GraphicsPipeline* pl, bool is_indexed, std::optional<PreparedBinding>* deferred,
+                  PendingDescriptorBind* pending_bind) {
+            return pl->ConfigureImpl<Spec>(is_indexed, deferred, pending_bind);
+        };
     }
 
     void SetEngine(Tegra::Engines::Maxwell3D* maxwell3d_, Tegra::MemoryManager* gpu_memory_) {
@@ -402,14 +555,23 @@ public:
 
 private:
     template <typename Spec>
-    bool ConfigureImpl(bool is_indexed);
+    bool ConfigureImpl(bool is_indexed, std::optional<PreparedBinding>* deferred,
+                       PendingDescriptorBind* pending_bind);
 
     void KeepImageDescriptors(size_t stage, size_t first_entry);
 
-    bool ConfigureDraw(const RescalingPushConstant& rescaling,
-                       const RenderAreaPushConstant& render_are);
+    bool CheckColorFeedbackLoop(std::span<const VideoCommon::ImageViewInOut> views,
+                                const std::array<bool, NUM_STAGES>& stages, size_t fragment_entry);
 
-    void MakePipeline(VkRenderPass render_pass);
+    bool ConfigureDraw(bool is_indexed, const RescalingPushConstant& rescaling,
+                       const RenderAreaPushConstant& render_area,
+                       std::optional<PreparedBinding>* deferred,
+                       PendingDescriptorBind* pending_bind = nullptr, bool skip_images = false);
+
+    void RecordBinding(const PreparedBinding& binding, const DescriptorUpdateEntry* descriptor_data,
+                       PendingDescriptorBind* pending_bind = nullptr);
+
+    void MakePipeline(VkRenderPass render_pass, Common::ThreadWorker* fragment_workers);
 
     void Validate();
 
@@ -425,10 +587,117 @@ private:
     GuestDescriptorQueue& guest_descriptor_queue;
     DescriptorBufferRing& descriptor_buffer_ring;
 
-    bool (*configure_func)(GraphicsPipeline*, bool){};
+    bool (*configure_func)(GraphicsPipeline*, bool, std::optional<PreparedBinding>*,
+                           PendingDescriptorBind*){};
+    std::array<bool, NUM_STAGES> stages_present{};
+    bool unlend_texel_buffers{};
+    bool unlend_images{};
 
-    std::vector<GraphicsPipelineCacheKey> transition_keys;
-    std::vector<GraphicsPipeline*> transitions;
+    template <typename T>
+        requires(std::is_trivially_copyable_v<T> && std::is_trivially_destructible_v<T>)
+    class PodBuffer {
+    public:
+        PodBuffer() noexcept = default;
+        ~PodBuffer() noexcept {
+            ::operator delete(ptr, std::align_val_t{alignof(T)});
+        }
+        PodBuffer(const PodBuffer&) = delete;
+        PodBuffer& operator=(const PodBuffer&) = delete;
+        PodBuffer(PodBuffer&& other) noexcept
+            : ptr{std::exchange(other.ptr, nullptr)},
+              count{std::exchange(other.count, 0)},
+              cap{std::exchange(other.cap, 0)} {}
+        PodBuffer& operator=(PodBuffer&& other) noexcept {
+            if (this != &other) {
+                ::operator delete(ptr, std::align_val_t{alignof(T)});
+                ptr = std::exchange(other.ptr, nullptr);
+                count = std::exchange(other.count, 0);
+                cap = std::exchange(other.cap, 0);
+            }
+            return *this;
+        }
+
+        void reserve(size_t new_cap) {
+            if (new_cap <= cap) {
+                return;
+            }
+            T* const next = static_cast<T*>(
+                ::operator new(new_cap * sizeof(T), std::align_val_t{alignof(T)}));
+            if (count != 0) {
+                std::memcpy(next, ptr, count * sizeof(T));
+            }
+            ::operator delete(ptr, std::align_val_t{alignof(T)});
+            ptr = next;
+            cap = new_cap;
+        }
+
+        void resize_uninitialized(size_t new_count) {
+            if (new_count > cap) {
+                reserve(new_count);
+            }
+            count = new_count;
+        }
+
+        void assign(const T* src, size_t n) {
+            count = 0;
+            if (n == 0) {
+                return;
+            }
+            if (n > cap) {
+                ::operator delete(ptr, std::align_val_t{alignof(T)});
+                ptr = static_cast<T*>(
+                    ::operator new(n * sizeof(T), std::align_val_t{alignof(T)}));
+                cap = n;
+            }
+            std::memcpy(ptr, src, n * sizeof(T));
+            count = n;
+        }
+
+        void clear() noexcept {
+            count = 0;
+        }
+
+        [[nodiscard]] T* data() noexcept {
+            return ptr;
+        }
+        [[nodiscard]] const T* data() const noexcept {
+            return ptr;
+        }
+        [[nodiscard]] size_t size() const noexcept {
+            return count;
+        }
+        [[nodiscard]] size_t capacity() const noexcept {
+            return cap;
+        }
+        [[nodiscard]] bool empty() const noexcept {
+            return count == 0;
+        }
+        [[nodiscard]] T* begin() noexcept {
+            return ptr;
+        }
+        [[nodiscard]] T* end() noexcept {
+            return ptr + count;
+        }
+        [[nodiscard]] const T* begin() const noexcept {
+            return ptr;
+        }
+        [[nodiscard]] const T* end() const noexcept {
+            return ptr + count;
+        }
+
+    private:
+        T* ptr{};
+        size_t count{};
+        size_t cap{};
+    };
+
+    struct HotTransition {
+        u64 tag;
+        GraphicsPipeline* pipeline;
+    };
+    static_assert(sizeof(HotTransition) == 16);
+
+    std::vector<HotTransition> hot_transitions;
     VideoCommon::EvictedPointerSlots::Slots mapped_pointers;
     u64 last_use_frame{};
     bool used{};
@@ -438,13 +707,16 @@ private:
     std::array<std::vector<u8>, NUM_STAGES> kept_spirv; ///< zstd, after the build
 
     std::array<Shader::Info, NUM_STAGES> stage_infos;
+    std::array<u32, NUM_STAGES> handle_cbufs{};
     std::array<u32, 5> enabled_uniform_buffer_masks{};
     VideoCommon::UniformBufferSizes uniform_buffer_sizes{};
     u32 num_descriptor_entries{};
     size_t num_image_elements{};
+    size_t fragment_view_offset{};
     std::vector<SampledImage> sampled_images;
     u32 num_textures{};
     bool fragment_has_color0_output{};
+    bool on_far_plane{};
     u32 color_output_mask{};
     bool writes_storage{};
     /// Every texture is sampled with a handle read from a constant buffer: ConfigureImpl can
@@ -467,6 +739,11 @@ private:
     std::array<std::array<std::pair<u16, u16>, Tegra::Engines::Maxwell3D::Regs::MaxConstBuffers>,
                NUM_STAGES>
         handle_word_index{};
+    std::array<std::array<u16, Tegra::Engines::Maxwell3D::Regs::MaxConstBuffers>, NUM_STAGES>
+        handle_word_value_offset{};
+    u32 total_handle_word_u32s{};
+    std::vector<u32> delta_handle_word_values;
+    bool delta_handle_words_valid{};
     std::vector<VideoCommon::ImageViewInOut> delta_views;
     std::vector<VideoCommon::SamplerId> delta_samplers;
     /// A descriptor whose handles the captured Configure computed at draw time: the descriptor
@@ -485,23 +762,33 @@ private:
     /// Delta draws: the image descriptor entries (first entry and count per
     /// stage) and rescaling words pushed for delta_views, which delta draws push again while no
     /// image changed its scale (TextureCache::ScaleEpoch).
-    std::vector<DescriptorUpdateEntry> kept_image_entries;
+    PodBuffer<DescriptorUpdateEntry> kept_image_entries;
     std::array<std::pair<u32, u32>, NUM_STAGES> kept_image_ranges{};
     std::array<u32, Shader::Backend::SPIRV::NUM_TEXTURE_AND_IMAGE_SCALING_WORDS> kept_rescaling{};
     u64 kept_scale_epoch{};
     bool kept_images_valid{};
+    u64 delta_rt_serial{~u64{0}};
+    bool delta_has_feedback_loop{};
+    bool delta_has_color_feedback{};
+    bool delta_samples_rt{};
+    bool delta_samples_rt_valid{};
 
-    vk::DescriptorSetLayout descriptor_set_layout;
+    VkDescriptorSetLayout descriptor_set_layout{}; ///< Owned by the PipelineLayoutCache
     DescriptorAllocator descriptor_allocator;
-    vk::PipelineLayout pipeline_layout;
+    VkPipelineLayout pipeline_layout{}; ///< Owned by the PipelineLayoutCache
     vk::DescriptorUpdateTemplate descriptor_update_template;
+    std::array<vk::Pipeline, 4> linked_libraries;
     vk::Pipeline pipeline;
 
     DescriptorBufferLayout descriptor_buffer_layout;
-    std::vector<DescriptorUpdateEntry> last_descriptor_payload;
+    PodBuffer<DescriptorUpdateEntry> last_descriptor_payload;
+    std::vector<u8> last_descriptor_bytes;
     VkDeviceSize last_descriptor_buffer_offset{};
     u32 last_descriptor_buffer_chunk{};
     u64 last_descriptor_buffer_generation{};
+    u64 last_handle_destroy_epoch{~u64{0}};
+    u64 last_push_descriptor_epoch{~u64{0}};
+    bool last_descriptor_used_kept_images{false};
 
     const bool worker_only_build;
     bool uses_push_descriptor{false};

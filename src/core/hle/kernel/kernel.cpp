@@ -16,6 +16,9 @@
 #include "common/assert.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
+#ifdef HAS_NCE
+#include "common/settings.h"
+#endif
 #include "common/thread.h"
 #include "common/thread_worker.h"
 #include "core/arm/arm_interface.h"
@@ -44,56 +47,81 @@
 #include "core/hle/kernel/k_worker_task_manager.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/physical_core.h"
+#include "core/hle/kernel/svc_results.h"
 #include "core/hle/result.h"
 #include "core/hle/service/server_manager.h"
 #include "core/hle/service/sm/sm.h"
 #include "core/memory.h"
 
+#if defined(_WIN32) && defined(__x86_64__) && !defined(_MSC_VER)
+extern "C" {
+__declspec(dllimport) unsigned long __stdcall TlsAlloc(void);
+__declspec(dllimport) int __stdcall TlsSetValue(unsigned long dwTlsIndex, void* lpTlsValue);
+}
+#endif
+
 namespace Kernel {
 
-// Can only be used by a single implementation PER THREAD
-struct ThreadLocalData {
+// Split hot trivial TLS fields (declared in kernel.h) from cold non-trivial dummy-thread storage
+// so hot TLS lookups compile without a dynamic TLS initialization guard or cross-TU call.
+struct ColdDummyThreadData {
     std::optional<KThread> raw_thread;
-    KThread* current_thread = nullptr;
     KThread* thread = nullptr;
-    u8 host_thread_id = UINT8_MAX;
-    bool is_phantom_mode_for_singlecore = false;
     bool lock = false;
 };
+
+static constinit thread_local HotThreadLocalData g_hot_tls{};
+static thread_local ColdDummyThreadData cold_tls;
+
+#if defined(_WIN32) && defined(__x86_64__) && !defined(_MSC_VER)
+static constexpr unsigned long HotTlsOutOfIndexes = 0xFFFFFFFFUL;
+static const unsigned long g_hot_tls_slot = ::TlsAlloc();
+
+static u32 InitHotTlsTebOffset() noexcept {
+    if (g_hot_tls_slot == HotTlsOutOfIndexes || g_hot_tls_slot >= 64UL) {
+        return 0u;
+    }
+    const u32 off = 0x1480u + static_cast<u32>(g_hot_tls_slot) * 8u;
+    void* const sentinel = reinterpret_cast<void*>(static_cast<uintptr_t>(0x5A5A'1234'5678'9ABCu));
+    ::TlsSetValue(g_hot_tls_slot, sentinel);
+    void* observed = nullptr;
+    asm volatile("movq %%gs:(%1), %0" : "=r"(observed) : "r"(static_cast<u64>(off)));
+    ::TlsSetValue(g_hot_tls_slot, nullptr);
+    return observed == sentinel ? off : 0u;
+}
+
+u32 g_hot_tls_teb_offset = InitHotTlsTebOffset();
+
+static inline void BindHotTls() noexcept {
+    if (g_hot_tls_teb_offset != 0u) [[likely]] {
+        ::TlsSetValue(g_hot_tls_slot, std::addressof(g_hot_tls));
+    }
+}
+#else
+static inline void BindHotTls() noexcept {}
+#endif
 
 struct KernelCore::Impl {
     static constexpr size_t ApplicationMemoryBlockSlabHeapSize = 20000;
     static constexpr size_t SystemMemoryBlockSlabHeapSize = 10000;
     static constexpr size_t BlockInfoSlabHeapSize = 4000;
     static constexpr size_t ReservedDynamicPageCount = 64;
-    // Be very careful when handling TLS data
-    // We do not want to concern ourselves with the appropriate way to manage them
-    // across **all** threads, we just need these for a few spare threads (+host/guest threads)
-    //
-    // Do not just read straight from here, use a reference beforehand, the cost of reading
-    // from TLS is greater than the cost of reading normal variables.
-    // But account that this Impl() is instanced once per program, and shared across threads
-    // so we can't use a reference for now.
-    //
-    // And we have the guarantee that the data won't move out of the way so we can safely
-    // take a reference to it. This isn't always universally true but this is "global" data
-    // so it will be statically given a TLS slot anyways.
-    static thread_local ThreadLocalData tls_data;
 
     explicit Impl(Core::System& system_, KernelCore& kernel_) : system{system_} {
-        tls_data.lock = true;
+        cold_tls.lock = true;
     }
 
     void SetMulticore(bool is_multi) {
         is_multicore = is_multi;
     }
 
-    void Initialize(KernelCore& kernel) {
+    Result Initialize(KernelCore& kernel) {
         hardware_timer.emplace(kernel);
         hardware_timer->Initialize();
 
         global_object_list_container.emplace(kernel);
         global_scheduler_context.emplace(kernel);
+        kernel.m_global_scheduler_context = std::addressof(*global_scheduler_context);
 
         // Derive the initial memory layout from the emulated board
         Init::InitializeSlabResourceCounts(kernel);
@@ -104,19 +132,44 @@ struct KernelCore::Impl {
         InitializeSystemResourceLimit(kernel, system.CoreTiming());
         InitializeMemoryLayout();
         InitializeShutdownThreads();
-        InitializePhysicalCores();
+        InitializePhysicalCores(kernel);
         InitializePreemption(kernel);
         InitializeGlobalData(kernel);
+
+        ON_RESULT_FAILURE {
+            AbortInitialization(kernel);
+        };
 
         // Initialize the Dynamic Slab Heaps.
         {
             const auto& pt_heap_region = memory_layout->GetPageTableHeapRegion();
             ASSERT(pt_heap_region.GetEndAddress() != 0);
-            InitializeResourceManagers(kernel, pt_heap_region.GetAddress(), pt_heap_region.GetSize());
+            R_TRY(InitializeResourceManagers(kernel, pt_heap_region.GetAddress(),
+                                             pt_heap_region.GetSize()));
         }
 
-        InitializeHackSharedMemory(kernel);
+        R_TRY(InitializeHackSharedMemory(kernel));
         RegisterHostThread(nullptr);
+        R_SUCCEED();
+    }
+
+    void AbortInitialization(KernelCore& kernel) {
+        system.CoreTiming().UnscheduleEvent(preemption_event);
+        for (auto& scheduler : schedulers) {
+            scheduler->GetSchedulerCurrentThread()->Close(kernel);
+            scheduler->GetIdleThread()->Close(kernel);
+        }
+        Shutdown(kernel);
+        global_scheduler_context.reset();
+        for (auto& core : cores) {
+            core.reset();
+        }
+        app_system_resource.reset();
+        sys_system_resource.reset();
+        page_table_heap.reset();
+        resource_manager_page_manager.reset();
+        memory_manager.reset();
+        memory_layout.reset();
     }
 
     void TerminateAllProcesses() {
@@ -130,9 +183,9 @@ struct KernelCore::Impl {
     }
 
     void Shutdown(KernelCore& kernel) {
-        is_shutting_down.store(true, std::memory_order_relaxed);
+        kernel.m_is_shutting_down.store(true, std::memory_order_relaxed);
         SCOPE_EXIT {
-            is_shutting_down.store(false, std::memory_order_relaxed);
+            kernel.m_is_shutting_down.store(false, std::memory_order_relaxed);
         };
 
         CloseServices();
@@ -145,15 +198,25 @@ struct KernelCore::Impl {
             // finalize can't unmap the next game's memory, and clear the arena.
             const u32 references = application_process->GetReferenceCount();
             application_process->GetPageTable().GetImpl().fastmem_arena = nullptr;
+#ifdef HAS_HYPERVISOR
+            application_process->ReleaseHypervisor();
+#endif
             application_process->Close(system.Kernel());
             application_process = nullptr;
             if (references > 1) {
                 LOG_WARNING(Kernel, "Application process still had {} references at shutdown",
                             references);
             }
-            auto& arena = system.DeviceMemory().buffer;
-            arena.Unmap(0, arena.VirtualSize(), false);
+            system.DeviceMemory().buffer.ResetVirtualMappings();
+#ifdef HAS_NCE
+        } else if (system.DeviceMemory().buffer.IsDirectMapped()) {
+            system.DeviceMemory().buffer.ResetVirtualMappings();
+#endif
         }
+
+#ifdef HAS_NCE
+        Settings::SetNceEnabled(false);
+#endif
 
         next_object_id = 0;
         next_kernel_process_id = KProcess::InitialProcessIdMin;
@@ -163,7 +226,7 @@ struct KernelCore::Impl {
         preemption_event = nullptr;
 
         // Cleanup persistent kernel objects
-        auto CleanupObject = [&kernel](KAutoObject* obj) {
+        auto CleanupObject = [&kernel](auto*& obj) {
             if (obj) {
                 obj->Close(kernel);
                 obj = nullptr;
@@ -181,8 +244,12 @@ struct KernelCore::Impl {
                 shutdown_threads[core_id] = nullptr;
             }
 
+            kernel.m_schedulers_ptr[core_id] = nullptr;
             schedulers[core_id].reset();
         }
+
+        g_hot_tls.current_scheduler = nullptr;
+        g_hot_tls.current_physical_core = nullptr;
 
         // Next host thead ID to use, IDs below NUM_CPU_CORES represent core threads, the rest others
         next_host_thread_id = Core::Hardware::NUM_CPU_CORES;
@@ -216,19 +283,41 @@ struct KernelCore::Impl {
 
         hardware_timer->Finalize();
         hardware_timer.reset();
+
+        // Servers may run again, for the next process.
+        std::scoped_lock lk{server_lock};
+        services_closed = false;
     }
 
     void CloseServices() {
-        // Ensures all servers gracefully shutdown.
-        std::scoped_lock lk{server_lock};
-        server_managers.clear();
+        // Ensures all servers gracefully shutdown. They are stopped without the server lock held:
+        // the services on guest cores all run on core 3, so one still starting would block that
+        // core on the lock in RunServer, and the servers waited on here could never stop (a close
+        // while the boot shader cache loads starts the guest cores just then). Servers that start
+        // from now on are refused, and kept until the kernel shuts down (the call from Shutdown).
+        std::vector<std::unique_ptr<Service::ServerManager>> managers;
+        {
+            std::scoped_lock lk{server_lock};
+            services_closed = true;
+            managers = std::move(server_managers);
+            server_managers.clear();
+            for (auto& refused : refused_servers) {
+                managers.push_back(std::move(refused));
+            }
+            refused_servers.clear();
+        }
+        for (auto& manager : managers) {
+            manager.reset();
+        }
     }
 
-    void InitializePhysicalCores() {
+    void InitializePhysicalCores(KernelCore& kernel) {
         for (u32 i = 0; i < Core::Hardware::NUM_CPU_CORES; i++) {
             auto const core = s32(i);
             schedulers[i].emplace(system.Kernel());
             cores[i].emplace(system.Kernel(), i);
+            kernel.m_schedulers_ptr[i] = std::addressof(*schedulers[i]);
+            kernel.m_cores_ptr[i] = std::addressof(*cores[i]);
 
             auto* main_thread{Kernel::KThread::Create(system.Kernel())};
             main_thread->SetCurrentCore(core);
@@ -281,7 +370,7 @@ struct KernelCore::Impl {
         system.CoreTiming().ScheduleLoopingEvent(time_interval, time_interval, preemption_event);
     }
 
-    void InitializeResourceManagers(KernelCore& kernel, KVirtualAddress address, size_t size) {
+    Result InitializeResourceManagers(KernelCore& kernel, KVirtualAddress address, size_t size) {
         // Ensure that the buffer is suitable for our use.
         ASSERT(Common::IsAligned(GetInteger(address), PageSize));
         ASSERT(Common::IsAligned(size, PageSize));
@@ -296,7 +385,7 @@ struct KernelCore::Impl {
         resource_manager_page_manager->Initialize(address, size, std::max<size_t>(PageSize, KPageBufferSlabHeap::BufferSize));
 
         // Initialize the KPageBuffer slab heap.
-        page_buffer_slab_heap.Initialize(system);
+        R_TRY(page_buffer_slab_heap.Initialize(system));
 
         // Initialize the fixed-size slabheaps.
         app_memory_block_heap.emplace();
@@ -348,6 +437,7 @@ struct KernelCore::Impl {
         // Set the managers for the system resources.
         app_system_resource->SetManagers(*app_memory_block_manager, *app_block_info_manager, *app_page_table_manager);
         sys_system_resource->SetManagers(*sys_memory_block_manager, *sys_block_info_manager, *sys_page_table_manager);
+        R_SUCCEED();
     }
 
     void InitializeShutdownThreads() {
@@ -380,44 +470,54 @@ struct KernelCore::Impl {
     /// Sets the host thread ID for the caller.
     u32 SetHostThreadId(std::size_t core_id) {
         // This should only be called during core init.
-        ASSERT(tls_data.host_thread_id == UINT8_MAX);
+        ASSERT(g_hot_tls.host_thread_id == 0xFFFFFFFFU);
 
         // The first four slots are reserved for CPU core threads
         ASSERT(core_id < Core::Hardware::NUM_CPU_CORES);
-        tls_data.host_thread_id = u8(core_id);
-        return tls_data.host_thread_id;
+        g_hot_tls.host_thread_id = static_cast<u32>(core_id);
+        BindHotTls();
+        return g_hot_tls.host_thread_id;
     }
 
     /// Gets the host thread ID for the caller
     u32 GetHostThreadId() const {
-        return tls_data.host_thread_id;
+        return g_hot_tls.host_thread_id;
     }
 
     // Gets the dummy KThread for the caller, allocating a new one if this is the first time
-    KThread* GetHostDummyThread(ThreadLocalData& t, KThread* existing_thread) {
-        if (t.thread == nullptr) {
+    KThread* GetHostDummyThread(KThread* existing_thread) {
+        if (cold_tls.thread == nullptr) {
             auto const initialize = [this](KThread* thread) {
                 ASSERT(KThread::InitializeDummyThread(system, thread, nullptr).IsSuccess());
                 return thread;
             };
-            t.raw_thread.emplace(system.Kernel());
-            t.thread = existing_thread ? existing_thread : initialize(&*t.raw_thread);
-            ASSERT(t.thread != nullptr);
+            cold_tls.raw_thread.emplace(system.Kernel());
+            cold_tls.thread = existing_thread ? existing_thread : initialize(&*cold_tls.raw_thread);
+            ASSERT(cold_tls.thread != nullptr);
         }
-        return t.thread;
+        return cold_tls.thread;
     }
 
     /// Registers a CPU core thread by allocating a host thread ID for it
-    void RegisterCoreThread(std::size_t core_id) {
+    void RegisterCoreThread(KernelCore& kernel, std::size_t core_id) {
         ASSERT(core_id < Core::Hardware::NUM_CPU_CORES);
         const auto this_id = SetHostThreadId(core_id);
-        if (!is_multicore)
+        if (is_multicore) {
+            g_hot_tls.current_scheduler = kernel.m_schedulers_ptr[core_id];
+            g_hot_tls.current_physical_core = kernel.m_cores_ptr[core_id];
+        } else {
             single_core_thread_id = this_id;
+            g_hot_tls.current_scheduler = nullptr;
+            g_hot_tls.current_physical_core = nullptr;
+        }
     }
 
     /// Registers a new host thread by allocating a host thread ID for it
     void RegisterHostThread(KThread* existing_thread) {
-        (void)GetHostDummyThread(tls_data, existing_thread);
+        g_hot_tls.current_scheduler = nullptr;
+        g_hot_tls.current_physical_core = nullptr;
+        BindHotTls();
+        (void)GetHostDummyThread(existing_thread);
     }
 
     [[nodiscard]] u32 GetCurrentHostThreadID() {
@@ -429,23 +529,24 @@ struct KernelCore::Impl {
 
     // Forces singlecore
     bool IsPhantomModeForSingleCore() const {
-        return tls_data.is_phantom_mode_for_singlecore;
+        return g_hot_tls.is_phantom_mode_for_singlecore;
     }
     void SetIsPhantomModeForSingleCore(bool value) {
         ASSERT(!is_multicore);
-        tls_data.is_phantom_mode_for_singlecore = value;
+        g_hot_tls.is_phantom_mode_for_singlecore = value;
     }
 
-    bool IsShuttingDown() const {
-        return is_shutting_down.load(std::memory_order_relaxed);
-    }
-
-    KThread* GetCurrentEmuThread(ThreadLocalData& t) {
-        return t.current_thread ? t.current_thread : (t.current_thread = GetHostDummyThread(t, nullptr));
+    LICHII_COLD_NO_INLINE KThread* GetCurrentEmuThreadSlow() {
+        BindHotTls();
+        if (g_hot_tls.current_thread != nullptr) {
+            return g_hot_tls.current_thread;
+        }
+        return g_hot_tls.current_thread = GetHostDummyThread(nullptr);
     }
 
     void SetCurrentEmuThread(KThread* thread) {
-        tls_data.current_thread = thread;
+        BindHotTls();
+        g_hot_tls.current_thread = thread;
     }
 
     void DeriveInitialMemoryLayout() {
@@ -750,7 +851,7 @@ struct KernelCore::Impl {
         memory_manager->Initialize(management_region.GetAddress(), management_region.GetSize());
     }
 
-    void InitializeHackSharedMemory(KernelCore& kernel) {
+    Result InitializeHackSharedMemory(KernelCore& kernel) {
         // Setup memory regions for emulated processes
         // TODO(bunnei): These should not be hardcoded regions initialized within the kernel
         constexpr std::size_t font_size{0x1100000};
@@ -763,21 +864,17 @@ struct KernelCore::Impl {
         time_shared_mem = KSharedMemory::Create(system.Kernel());
         hidbus_shared_mem = KSharedMemory::Create(system.Kernel());
 
-        font_shared_mem->Initialize(system.Kernel(), system.DeviceMemory(), nullptr, Svc::MemoryPermission::None,
-                                    Svc::MemoryPermission::Read, font_size);
-        KSharedMemory::Register(kernel, font_shared_mem);
-
-        irs_shared_mem->Initialize(system.Kernel(), system.DeviceMemory(), nullptr, Svc::MemoryPermission::None,
-                                   Svc::MemoryPermission::Read, irs_size);
-        KSharedMemory::Register(kernel, irs_shared_mem);
-
-        time_shared_mem->Initialize(system.Kernel(), system.DeviceMemory(), nullptr, Svc::MemoryPermission::None,
-                                    Svc::MemoryPermission::Read, time_size);
-        KSharedMemory::Register(kernel, time_shared_mem);
-
-        hidbus_shared_mem->Initialize(system.Kernel(), system.DeviceMemory(), nullptr, Svc::MemoryPermission::None,
-                                      Svc::MemoryPermission::Read, hidbus_size);
-        KSharedMemory::Register(kernel, hidbus_shared_mem);
+        for (const auto& [memory, size] :
+             std::array{std::pair{font_shared_mem, font_size}, std::pair{irs_shared_mem, irs_size},
+                        std::pair{time_shared_mem, time_size},
+                        std::pair{hidbus_shared_mem, hidbus_size}}) {
+            R_UNLESS(memory != nullptr, ResultOutOfResource);
+            R_TRY(memory->Initialize(kernel, system.DeviceMemory(), nullptr,
+                                     Svc::MemoryPermission::None, Svc::MemoryPermission::Read,
+                                     size));
+            KSharedMemory::Register(kernel, memory);
+        }
+        R_SUCCEED();
     }
 
     std::mutex registered_objects_lock;
@@ -811,6 +908,11 @@ struct KernelCore::Impl {
 
     std::mutex server_lock;
     std::vector<std::unique_ptr<Service::ServerManager>> server_managers;
+    bool services_closed{}; ///< Set once CloseServices ran, guarded by server_lock
+    /// Servers refused while services close, kept until the kernel shuts down: their handlers stay
+    /// reachable through sm (glue's time manager calls psc's time:m, which registers services on
+    /// its server). Guarded by server_lock.
+    std::vector<std::unique_ptr<Service::ServerManager>> refused_servers;
 
     std::array<std::optional<Kernel::PhysicalCore>, Core::Hardware::NUM_CPU_CORES> cores;
 
@@ -849,7 +951,6 @@ struct KernelCore::Impl {
     std::array<std::optional<Kernel::KScheduler>, Core::Hardware::NUM_CPU_CORES> schedulers{};
 
     bool is_multicore{};
-    std::atomic_bool is_shutting_down{};
     u32 single_core_thread_id{};
 
     std::array<u64, Core::Hardware::NUM_CPU_CORES> svc_ticks{};
@@ -860,18 +961,22 @@ struct KernelCore::Impl {
     Core::System& system;
 };
 
-thread_local ThreadLocalData KernelCore::Impl::tls_data{};
-
-KernelCore::KernelCore(Core::System& system) : impl{std::make_unique<Impl>(system, *this)} {}
+KernelCore::KernelCore(Core::System& system)
+    : impl{std::make_unique<Impl>(system, *this)}, m_system_ptr{std::addressof(system)} {}
 KernelCore::~KernelCore() = default;
 
 void KernelCore::SetMulticore(bool is_multicore) {
+    m_is_multicore = is_multicore;
     impl->SetMulticore(is_multicore);
 }
 
-void KernelCore::Initialize() {
+Result KernelCore::Initialize() {
     slab_heap_container = std::make_unique<SlabHeapContainer>();
-    impl->Initialize(*this);
+    const auto result = impl->Initialize(*this);
+    if (result.IsFailure()) {
+        slab_heap_container.reset();
+    }
+    return result;
 }
 
 void KernelCore::Shutdown() {
@@ -932,50 +1037,52 @@ std::list<KScopedAutoObject<KProcess>> KernelCore::GetProcessList() {
     return processes;
 }
 
-Kernel::GlobalSchedulerContext& KernelCore::GlobalSchedulerContext() {
-    return *impl->global_scheduler_context;
-}
-
-const Kernel::GlobalSchedulerContext& KernelCore::GlobalSchedulerContext() const {
-    return *impl->global_scheduler_context;
-}
-
-Kernel::KScheduler& KernelCore::Scheduler(std::size_t id) {
-    return *impl->schedulers[id];
-}
-
-const Kernel::KScheduler& KernelCore::Scheduler(std::size_t id) const {
-    return *impl->schedulers[id];
-}
-
-Kernel::PhysicalCore& KernelCore::PhysicalCore(std::size_t id) {
-    return *impl->cores[id];
-}
-
-const Kernel::PhysicalCore& KernelCore::PhysicalCore(std::size_t id) const {
-    return *impl->cores[id];
-}
-
-size_t KernelCore::CurrentPhysicalCoreIndex() const {
-    const u32 core_id = impl->GetCurrentHostThreadID();
+LICHII_COLD_NO_INLINE size_t KernelCore::CurrentPhysicalCoreIndexSlow() const noexcept {
+    const u32 core_id = GetCurrentHostThreadIDSlow();
     if (core_id >= Core::Hardware::NUM_CPU_CORES) {
         return Core::Hardware::NUM_CPU_CORES - 1;
     }
     return core_id;
 }
 
-Kernel::PhysicalCore& KernelCore::CurrentPhysicalCore() {
-    return *impl->cores[CurrentPhysicalCoreIndex()];
-}
-
-const Kernel::PhysicalCore& KernelCore::CurrentPhysicalCore() const {
-    return *impl->cores[CurrentPhysicalCoreIndex()];
-}
-
-Kernel::KScheduler* KernelCore::CurrentScheduler() {
-    if (auto const core_id = impl->GetCurrentHostThreadID(); core_id < Core::Hardware::NUM_CPU_CORES)
-        return std::addressof(*impl->schedulers[core_id]);
+LICHII_COLD_NO_INLINE Kernel::KScheduler* KernelCore::CurrentSchedulerSlow() noexcept {
+    if (m_is_multicore) {
+        return g_hot_tls.current_scheduler;
+    }
+    if (auto const core_id = GetCurrentHostThreadIDSlow();
+        core_id < Core::Hardware::NUM_CPU_CORES) {
+        return m_schedulers_ptr[core_id];
+    }
     return {}; // This is expected when called from not a guest thread
+}
+
+LICHII_COLD_NO_INLINE Kernel::PhysicalCore& KernelCore::CurrentPhysicalCoreSlow() noexcept {
+    if (auto* const core = g_hot_tls.current_physical_core; core != nullptr) {
+        return *core;
+    }
+    return *m_cores_ptr[CurrentPhysicalCoreIndexSlow()];
+}
+
+LICHII_COLD_NO_INLINE const Kernel::PhysicalCore& KernelCore::CurrentPhysicalCoreSlow() const noexcept {
+    if (const auto* const core = g_hot_tls.current_physical_core; core != nullptr) {
+        return *core;
+    }
+    return *m_cores_ptr[CurrentPhysicalCoreIndexSlow()];
+}
+
+LICHII_COLD_NO_INLINE KThread* KernelCore::GetCurrentEmuThreadSlow() const noexcept {
+    return impl->GetCurrentEmuThreadSlow();
+}
+
+LICHII_COLD_NO_INLINE void KernelCore::SetCurrentEmuThreadSlow(KThread* thread) noexcept {
+    impl->SetCurrentEmuThread(thread);
+}
+
+LICHII_COLD_NO_INLINE u32 KernelCore::GetCurrentHostThreadIDSlow() const noexcept {
+    if (m_is_multicore) {
+        return g_hot_tls.host_thread_id;
+    }
+    return impl->GetCurrentHostThreadID();
 }
 
 Kernel::KHardwareTimer& KernelCore::HardwareTimer() {
@@ -1017,13 +1124,24 @@ void KernelCore::UnregisterInUseObject(KAutoObject* object) {
 void KernelCore::RunServer(std::unique_ptr<Service::ServerManager>&& server_manager) {
     auto* manager = server_manager.get();
 
+    bool refused = false;
     {
         std::scoped_lock lk{impl->server_lock};
-        if (impl->is_shutting_down) {
-            return;
+        if (m_is_shutting_down.load(std::memory_order_relaxed) || impl->services_closed) {
+            refused = true;
+        } else {
+            impl->server_managers.emplace_back(std::move(server_manager));
         }
+    }
 
-        impl->server_managers.emplace_back(std::move(server_manager));
+    if (refused) {
+        // Services are closing: this server never runs. It stays ours until SkipLoop is done, so a
+        // CloseServices running meanwhile can't destroy it under us. Then the kernel keeps it until
+        // it shuts down.
+        manager->SkipLoop();
+        std::scoped_lock lk{impl->server_lock};
+        impl->refused_servers.emplace_back(std::move(server_manager));
+        return;
     }
 
     manager->LoopProcess();
@@ -1046,7 +1164,7 @@ u64 KernelCore::CreateNewUserProcessID() {
 }
 
 void KernelCore::RegisterCoreThread(std::size_t core_id) {
-    impl->RegisterCoreThread(core_id);
+    impl->RegisterCoreThread(*this, core_id);
 }
 
 void KernelCore::RegisterHostThread(KThread* existing_thread) {
@@ -1150,18 +1268,6 @@ void KernelCore::RunOnGuestCoreProcess(std::string&& process_name, std::function
 
     // Begin running the thread.
     ASSERT(R_SUCCEEDED(thread->Run(*this)));
-}
-
-u32 KernelCore::GetCurrentHostThreadID() const {
-    return impl->GetCurrentHostThreadID();
-}
-
-KThread* KernelCore::GetCurrentEmuThread() const {
-    return impl->GetCurrentEmuThread(Impl::tls_data);
-}
-
-void KernelCore::SetCurrentEmuThread(KThread* thread) {
-    impl->SetCurrentEmuThread(thread);
 }
 
 KObjectNameGlobalData& KernelCore::ObjectNameGlobalData() {
@@ -1283,14 +1389,6 @@ void KernelCore::ShutdownCores() {
         void(thread->Run(*this));
 }
 
-bool KernelCore::IsMulticore() const {
-    return impl->is_multicore;
-}
-
-bool KernelCore::IsShuttingDown() const {
-    return impl->IsShuttingDown();
-}
-
 void KernelCore::ExceptionalExitApplication() {
     exception_exited = true;
     SuspendEmulation(true);
@@ -1316,20 +1414,12 @@ const KMemoryLayout& KernelCore::MemoryLayout() const {
     return *impl->memory_layout;
 }
 
-bool KernelCore::IsPhantomModeForSingleCore() const {
+bool KernelCore::IsPhantomModeForSingleCoreSlow() const {
     return impl->IsPhantomModeForSingleCore();
 }
 
 void KernelCore::SetIsPhantomModeForSingleCore(bool value) {
     impl->SetIsPhantomModeForSingleCore(value);
-}
-
-Core::System& KernelCore::System() {
-    return impl->system;
-}
-
-const Core::System& KernelCore::System() const {
-    return impl->system;
 }
 
 struct KernelCore::SlabHeapContainer {

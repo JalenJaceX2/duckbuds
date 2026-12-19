@@ -63,10 +63,6 @@ struct PageTable {
             return mapping_id < INVALID_BLOCK_ID ? static_cast<u16>(mapping_id) : INVALID_BLOCK_ID;
         }
 
-        [[nodiscard]] static constexpr bool CanFastSpan(u16 first, u16 last) noexcept {
-            return first != INVALID_BLOCK_ID && first == last;
-        }
-
         struct Data {
             Data(bool marked_, PageType type_, u16 block_, u64 page_)
                 : marked(static_cast<u64>(marked_)       & 0b1)
@@ -107,8 +103,9 @@ struct PageTable {
         }
 
         /// Write page info atomically
-        inline void Store(bool marked, PageType type, u16 block, uintptr_t pointer) noexcept {
-            data_raw.store(std::bit_cast<u64>(Data{marked, type, block, pointer}));
+        inline void Store(bool marked, PageType type, u16 block, uintptr_t pointer,
+                          std::memory_order order = std::memory_order_seq_cst) noexcept {
+            data_raw.store(std::bit_cast<u64>(Data{marked, type, block, pointer}), order);
         }
 
         inline void MarkRasterizerCached() noexcept {

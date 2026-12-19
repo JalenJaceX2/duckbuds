@@ -9,8 +9,12 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdlib>
+#include <cstring>
+#include <initializer_list>
 #include <optional>
 #include <span>
+#include <string_view>
+#include <utility>
 #include <vector>
 #include <boost/container/small_vector.hpp>
 #include <deque>
@@ -142,9 +146,159 @@ struct CommandWordsAllocator {
     }
 };
 
+/// Uninitialized POD buffer backed by CommandWordsPool, replacing
+/// std::vector<CommandHeader, CommandWordsAllocator<CommandHeader>> so resize(n) skips
+/// zero-filling words immediately overwritten by memcpy and destruction is O(1).
+class CommandWordsBuffer final {
+public:
+    using value_type = CommandHeader;
+    using size_type = std::size_t;
+    using iterator = CommandHeader*;
+    using const_iterator = const CommandHeader*;
+
+    CommandWordsBuffer() noexcept = default;
+    ~CommandWordsBuffer() noexcept {
+        Release();
+    }
+
+    CommandWordsBuffer(CommandWordsBuffer&& other) noexcept
+        : ptr{std::exchange(other.ptr, nullptr)},
+          count{std::exchange(other.count, 0)},
+          cap{std::exchange(other.cap, 0)} {}
+
+    CommandWordsBuffer& operator=(CommandWordsBuffer&& other) noexcept {
+        if (this != &other) {
+            Release();
+            ptr = std::exchange(other.ptr, nullptr);
+            count = std::exchange(other.count, 0);
+            cap = std::exchange(other.cap, 0);
+        }
+        return *this;
+    }
+
+    CommandWordsBuffer(const CommandWordsBuffer& other) {
+        if (other.count != 0) {
+            resize(other.count);
+            std::memcpy(ptr, other.ptr, other.count * sizeof(CommandHeader));
+        }
+    }
+
+    CommandWordsBuffer& operator=(const CommandWordsBuffer& other) {
+        if (this != &other) {
+            resize(other.count);
+            if (other.count != 0) {
+                std::memcpy(ptr, other.ptr, other.count * sizeof(CommandHeader));
+            }
+        }
+        return *this;
+    }
+
+    CommandWordsBuffer(std::initializer_list<CommandHeader> init) {
+        if (init.size() != 0) {
+            resize(init.size());
+            std::memcpy(ptr, init.begin(), init.size() * sizeof(CommandHeader));
+        }
+    }
+
+    CommandWordsBuffer& operator=(std::initializer_list<CommandHeader> init) {
+        resize(init.size());
+        if (init.size() != 0) {
+            std::memcpy(ptr, init.begin(), init.size() * sizeof(CommandHeader));
+        }
+        return *this;
+    }
+
+    void resize(std::size_t n) {
+        if (n > cap) {
+            Grow(n);
+        }
+        count = n;
+    }
+
+    void reserve(std::size_t n) {
+        if (n > cap) {
+            Grow(n);
+        }
+    }
+
+    void push_back(CommandHeader value) {
+        if (count == cap) {
+            Grow(cap == 0 ? 64 : cap * 2);
+        }
+        ptr[count++] = value;
+    }
+
+    void clear() noexcept {
+        count = 0;
+    }
+
+    [[nodiscard]] CommandHeader* data() noexcept {
+        return ptr;
+    }
+    [[nodiscard]] const CommandHeader* data() const noexcept {
+        return ptr;
+    }
+    [[nodiscard]] std::size_t size() const noexcept {
+        return count;
+    }
+    [[nodiscard]] std::size_t capacity() const noexcept {
+        return cap;
+    }
+    [[nodiscard]] bool empty() const noexcept {
+        return count == 0;
+    }
+    [[nodiscard]] CommandHeader& operator[](std::size_t index) noexcept {
+        return ptr[index];
+    }
+    [[nodiscard]] const CommandHeader& operator[](std::size_t index) const noexcept {
+        return ptr[index];
+    }
+    [[nodiscard]] iterator begin() noexcept {
+        return ptr;
+    }
+    [[nodiscard]] iterator end() noexcept {
+        return ptr + count;
+    }
+    [[nodiscard]] const_iterator begin() const noexcept {
+        return ptr;
+    }
+    [[nodiscard]] const_iterator end() const noexcept {
+        return ptr + count;
+    }
+
+private:
+    void Release() noexcept {
+        if (ptr != nullptr) {
+            CommandWordsPool::Deallocate(ptr, cap * sizeof(CommandHeader));
+            ptr = nullptr;
+            count = 0;
+            cap = 0;
+        }
+    }
+
+    void Grow(std::size_t new_cap) {
+        auto* const next =
+            static_cast<CommandHeader*>(CommandWordsPool::Allocate(new_cap * sizeof(CommandHeader)));
+        if (count != 0) {
+            std::memcpy(next, ptr, count * sizeof(CommandHeader));
+        }
+        if (ptr != nullptr) {
+            CommandWordsPool::Deallocate(ptr, cap * sizeof(CommandHeader));
+        }
+        ptr = next;
+        cap = new_cap;
+    }
+
+    CommandHeader* ptr{};
+    std::size_t count{};
+    std::size_t cap{};
+};
+
 struct CommandList final {
     CommandList() = default;
     explicit CommandList(std::size_t size) : command_lists(size) {}
+    CommandList(std::size_t size, boost::container::default_init_t)
+        : command_lists(size, boost::container::default_init) {}
     explicit CommandList(boost::container::small_vector<CommandHeader, 512>&& prefetch_command_list_)
         : prefetch_command_list{std::move(prefetch_command_list_)} {}
 
@@ -154,7 +308,7 @@ struct CommandList final {
     std::vector<u64> submit_hashes;
     /// The entries' words when they were submitted (NX2), each entry's at submitted_offsets[i]:
     /// executed instead of the memory, which the game may already be refilling for a later frame.
-    std::vector<CommandHeader, CommandWordsAllocator<CommandHeader>> submitted_words;
+    CommandWordsBuffer submitted_words;
     std::vector<u32> submitted_offsets;
     /// Entries (ascending) not copied when submitted, because a GPU map still queued covers them:
     /// DmaPusher::Push copies them after the map, and until then they read memory.
@@ -236,13 +390,17 @@ private:
     bool Step();
     /// Returns how many words were processed: fewer than given when a semaphore acquire
     /// suspended the channel.
-    size_t ProcessCommands(std::span<const CommandHeader> commands, size_t word_offset = 0);
+    size_t ProcessCommands(std::span<const CommandHeader> commands, size_t word_offset = 0,
+                           std::string_view source = {}, const CommandHeader* snapshot = nullptr);
     size_t command_resume_offset{}; ///< Words of the current entry done before a suspension
 
     void SetState(const CommandHeader& command_header);
 
     void CallMethod(u32 argument);
     void CallMultiMethod(const u32* base_start, u32 num_methods);
+    void CaptureMmeWords(std::span<const u32> words, size_t word_offset,
+                         std::string_view source, const CommandHeader* snapshot,
+                         u32 inline_header = 0) const;
     [[nodiscard]] bool WantsSegment() const;
     void ReportUnboundSubchannel();
     void WatchArgument(u32 method, u32 argument) const;
@@ -255,9 +413,13 @@ public:
     void RecordParsedEntry(const CommandListHeader& header, std::span<const CommandHeader> commands);
     /// Whether the entry lies on device pages the GPU has written (NX2).
     bool IsGpuWrittenCommands(GPUVAddr address, size_t size);
-    /// A copy engine method sent to the split's back: a launch that releases its semaphore tells
-    /// the front what it writes (GpuSplit::NoteSemaphoreWrite).
-    void NoteDmaSemaphore(u32 method, u32 argument);
+    /// A method sent to the split's back as it is: keeps the copy and inline-to-memory engines'
+    /// registers, as their CallMethod and ConsumeSink store them.
+    void ShadowEngineMethod(Engines::EngineTypes type, u32 method, u32 argument);
+    /// What the back writes running that method, with the registers ShadowEngineMethod kept:
+    /// copies and their semaphores, inline-to-memory uploads (GpuSplit::NoteWrite), and what a
+    /// copy's semaphore writes (GpuSplit::NoteSemaphoreWrite).
+    void NoteEngineWrites(Engines::EngineTypes type, u32 method);
     /// Copies the list's words from memory again, as of suspension count `now`, from entry
     /// `first_entry` on (the entries before it ran already). Waits for the list's copier job first.
     void RefreshSnapshot(CommandList& list, u64 now, size_t first_entry = 0);
@@ -284,15 +446,19 @@ public:
     /// flushes and reads guest memory. With `pending`, a copy the GPU has not finished sets
     /// `*pending` and pending_list_tick instead of waiting (the result is false then).
     bool ReadGpuWrittenCommands(GPUVAddr address, u32 count, bool* pending = nullptr);
-    /// List-fed grid macros (nx2_list_grid.h): the entry at `address` is the three GPU-written
-    /// parameters of a call the compute engine stores as markers. Returns whether it took them
-    /// without reading them (no wait for the back, the host GPU or a copy).
-    bool TakeListGrid(GPUVAddr address, u32 count);
-    /// The three words of the list kept as `keep_id`, after everything sent so far (a wait for
-    /// the back and the host GPU). False if they are no longer kept.
-    bool ReadListWords(GPUVAddr address, u64 keep_id, std::span<u32> words);
+    /// Takes a complete compute macro call's GPU-written parameters as slot placeholders when
+    /// a tagged dry run proves the front can leave their values to the host GPU.
+    bool TakeGpuWrittenListWords(const CommandListHeader& header);
     /// Brings command list words the GPU wrote (still only in host buffers) to guest memory.
     bool FlushGpuWrittenCommands(GPUVAddr address, size_t size);
+    /// A safe read of a command list on the split's front: the GPU-written list tracking follows
+    /// the buffer cache, so what the texture and query caches hold of the list (images, reports)
+    /// is written out on the back after the work sent before it, as a safe read flushes it. The
+    /// caches are asked once the work before the last host-level wait has run (WaitForSync). Only
+    /// a list that is read from memory (`live`) or that an image wrote is flushed. After an image
+    /// write every cache is flushed, the buffer cache too, and it returns true: the list is read
+    /// from guest memory, not from its submit-time copy or a buffer cache list copy.
+    bool FlushCachedCommands(GPUVAddr address, size_t size, bool live);
 
 private:
 
@@ -329,7 +495,8 @@ public:
         bool increment_once;
         GPUVAddr resume_address; ///< Where the entry that continues the method starts
     };
-    void ResolveSplitMethod(GPUVAddr entry_address);
+    void ResolveSplitMethod(GPUVAddr entry_address, bool park);
+    bool SplitResumesLater(const CommandList& list, size_t from) const;
     static constexpr size_t MaxParkedMethods = 16;
 
     // Read per channel, not at static initialization, which runs before the frontend loads
@@ -352,12 +519,20 @@ public:
     std::array<ParsedEntry, 64> parsed_entries{};
     size_t parsed_entry_count{};
     std::vector<ParkedMethod> parked_methods;
-    GPUVAddr split_method_end{}; ///< End of the last entry that ended inside a method
+    GPUVAddr split_method_end{}; ///< Expected contiguous address for the unfinished method
 
     std::array<Engines::EngineInterface*, max_subchannels> subchannels{};
     std::array<Engines::EngineTypes, max_subchannels> subchannel_type;
-    /// The copy engine's semaphore address (high, low) and payload as sent (NoteDmaSemaphore).
-    std::array<u32, 3> dma_semaphore{};
+    /// The registers of the channel's copy engine (MaxwellDMA::RegisterCount), its
+    /// inline-to-memory engine (KeplerMemory::Regs::NUM_REGS), and its 2D destination surface
+    /// (Fermi2D::DstRegisterCount), as the methods sent left them (ShadowEngineMethod): where the
+    /// back's copies, uploads, and 2D blits write.
+    static constexpr size_t DmaRegisterCount = 0x800;
+    static constexpr size_t InlineToMemoryRegisterCount = 0x7f;
+    static constexpr size_t Fermi2DDstRegisterCount = 10;
+    std::array<u32, DmaRegisterCount> dma_registers{};
+    std::array<u32, InlineToMemoryRegisterCount> inline_to_memory_registers{};
+    std::array<u32, Fermi2DDstRegisterCount> fermi2d_dst_registers{};
 
     Engines::Puller puller;
     std::mutex sync_mutex;

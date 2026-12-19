@@ -24,12 +24,16 @@ struct PageTable;
 } // namespace Common
 
 namespace Core {
+class HvVm;
 class System;
 class GPUDirtyMemoryManager;
 } // namespace Core
 
 namespace Kernel {
 class KProcess;
+namespace Svc {
+enum class CreateProcessFlag : u32;
+}
 } // namespace Kernel
 
 namespace Tegra {
@@ -40,6 +44,11 @@ namespace Core::Memory {
 
 /// Counts unmapped reads on this host thread since the CPU callbacks last checked (debug aid).
 u32& UnmappedReadFlag();
+
+/// Set on a guest core while the GPU answers a read whose page traps it just disarmed (read
+/// traps on): the rasterizer then traps those pages again if GPU data it does not flush for this
+/// read is left on them. Never set with read traps off.
+inline thread_local bool t_read_trap_disarmed{};
 
 /**
  * Page size used by the ARM architecture. This is the smallest granularity with which memory can
@@ -82,7 +91,12 @@ public:
      *
      * @param process The process to use the page table of.
      */
-    void SetCurrentPageTable(Kernel::KProcess& process);
+    void SetCurrentPageTable(Kernel::KProcess& process, Kernel::Svc::CreateProcessFlag flags = {});
+
+#ifdef HAS_HYPERVISOR
+    std::shared_ptr<Core::HvVm> GetHypervisor() const;
+    void ReleaseHypervisor();
+#endif
 
     /**
      * Maps an allocated buffer onto a region of the emulated process address space.
@@ -505,6 +519,15 @@ public:
     void SetGPUDirtyManagers(std::span<Core::GPUDirtyMemoryManager> managers);
 
     bool InvalidateNCE(Common::ProcessAddress vaddr, size_t size);
+#ifdef HAS_NATIVE_PAGE_PROTECTION
+    /// Returns the retry key when the access was made possible, and nothing when it was refused.
+    /// guest_unmapped tells a page the guest never mapped from one it mapped without this
+    /// access, which is what lets the caller apply the memory-abort fallback to the first but
+    /// not the second.
+    std::optional<u64> RecoverNceAccess(u64 fault_address, bool write,
+                                        std::optional<u64> prior_trap,
+                                        bool* guest_unmapped = nullptr);
+#endif
 
     bool InvalidateSeparateHeap(void* fault_address);
 

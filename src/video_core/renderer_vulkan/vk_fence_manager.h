@@ -2,7 +2,7 @@
 
 #pragma once
 
-#include <memory>
+#include <type_traits>
 
 #include "video_core/fence_manager.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
@@ -24,20 +24,28 @@ class Scheduler;
 
 class InnerFence : public VideoCommon::FenceBase {
 public:
-    explicit InnerFence(Scheduler& scheduler_, bool is_stubbed_);
-    ~InnerFence();
+    InnerFence() noexcept : FenceBase{true} {}
+    explicit InnerFence(Scheduler& scheduler_, bool is_stubbed_) noexcept;
+    ~InnerFence() = default;
 
-    void Queue();
+    InnerFence(const InnerFence&) noexcept = default;
+    InnerFence& operator=(const InnerFence&) noexcept = default;
+    InnerFence(InnerFence&&) noexcept = default;
+    InnerFence& operator=(InnerFence&&) noexcept = default;
+
+    /// submit_now: never deferred (Scheduler::DeferFlush).
+    void Queue(bool submit_now = false);
 
     bool IsSignaled() const;
 
     void Wait();
 
 private:
-    Scheduler& scheduler;
+    Scheduler* scheduler{};
     u64 wait_tick = 0;
 };
-using Fence = std::shared_ptr<InnerFence>;
+static_assert(std::is_trivially_destructible_v<InnerFence>);
+using Fence = InnerFence;
 
 struct FenceManagerParams {
     using FenceType = Fence;
@@ -55,6 +63,7 @@ public:
     explicit FenceManager(VideoCore::RasterizerInterface& rasterizer, Tegra::GPU& gpu,
                           TextureCache& texture_cache, BufferCache& buffer_cache,
                           QueryCache& query_cache, const Device& device, Scheduler& scheduler);
+    ~FenceManager() override;
 
 protected:
     Fence CreateFence(bool is_stubbed) override;

@@ -21,6 +21,7 @@
 #include "common/sparse_large_vector.h"
 #include "video_core/invalidation_accumulator.h"
 #include "video_core/cache_types.h"
+#include "video_core/gpu_trace/map_log.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/pte_kind.h"
 
@@ -32,9 +33,15 @@ namespace Core {
 class System;
 } // namespace Core
 
+namespace VideoCommon::GpuTrace {
+struct StateAccess;
+}
+
 namespace Tegra {
 
-class MemoryManager final {
+class MemoryManager final : public std::enable_shared_from_this<MemoryManager> {
+    friend struct ::VideoCommon::GpuTrace::StateAccess;
+
 public:
     explicit MemoryManager(Core::System& system_, u64 address_space_bits_ = 40,
                            GPUVAddr split_address = 1ULL << 34, u64 big_page_bits_ = 16,
@@ -47,6 +54,13 @@ public:
     // Switch 2: GPU address of the read-only syncpoint shim (u32 per syncpoint); 0 = none.
     void SetNativeSyncpointShim(GPUVAddr address);
     static constexpr u32 NumShimSyncpoints = 192; // Tegra::Host1x::SyncpointManager
+    /// Whether [address, address + size) overlaps the syncpoint shim, whose words Read serves
+    /// from the guest syncpoints instead of memory.
+    [[nodiscard]] bool OverlapsSyncpointShim(GPUVAddr address, u64 size) const {
+        const GPUVAddr shim = native_syncpoint_shim.load(std::memory_order_acquire);
+        return shim != 0 && address < shim + NumShimSyncpoints * sizeof(u32) &&
+               address + size > shim;
+    }
 
     /// Switch 2 lays out block-linear surfaces with the console's GOB swizzle.
     void EnableNativeTiling() {
@@ -66,7 +80,39 @@ public:
     /// Binds a renderer to the memory manager.
     void BindRasterizer(VideoCore::RasterizerInterface* rasterizer);
 
-    [[nodiscard]] std::optional<DAddr> GpuToCpuAddress(GPUVAddr addr) const;
+    [[nodiscard]]
+#if defined(__clang__) || defined(__GNUC__)
+    [[gnu::always_inline]] inline
+#elif defined(_MSC_VER)
+    __forceinline
+#else
+    inline
+#endif
+    std::optional<DAddr> GpuToCpuAddress(GPUVAddr gpu_addr) const noexcept {
+        if (gpu_addr < address_space_size) [[likely]] {
+            const std::size_t big_index = gpu_addr >> big_page_bits;
+            if (GetBigEntryFast(big_index) == EntryType::Mapped) {
+                const DAddr dev_addr =
+                    (static_cast<DAddr>(big_page_table_dev.GetUnchecked(big_index))
+                     << cpu_page_bits) +
+                    (gpu_addr & big_page_mask);
+                if ((dev_addr >> MaxwellDeviceMemoryManager::AS_BITS) == 0) [[likely]] {
+                    return dev_addr;
+                }
+            } else {
+                const std::size_t small_index = gpu_addr >> page_bits;
+                if (GetSmallEntryFast(small_index) == EntryType::Mapped) [[likely]] {
+                    const DAddr dev_addr =
+                        (static_cast<DAddr>(page_table[small_index]) << cpu_page_bits) +
+                        (gpu_addr & page_mask);
+                    if ((dev_addr >> MaxwellDeviceMemoryManager::AS_BITS) == 0) [[likely]] {
+                        return dev_addr;
+                    }
+                }
+            }
+        }
+        return GpuToCpuAddressSlow(gpu_addr);
+    }
 
     [[nodiscard]] std::optional<DAddr> GpuToCpuAddress(GPUVAddr addr, std::size_t size) const;
 
@@ -76,8 +122,81 @@ public:
     template <typename T>
     void Write(GPUVAddr addr, T data);
 
-    [[nodiscard]] u8* GetPointer(GPUVAddr addr);
-    [[nodiscard]] const u8* GetPointer(GPUVAddr addr) const;
+    [[nodiscard]]
+#if defined(__clang__) || defined(__GNUC__)
+    [[gnu::always_inline]] inline
+#elif defined(_MSC_VER)
+    __forceinline
+#else
+    inline
+#endif
+    u8* GetPointer(GPUVAddr gpu_addr) noexcept {
+        if (gpu_addr < address_space_size) [[likely]] {
+            const std::size_t big_index = gpu_addr >> big_page_bits;
+            if (GetBigEntryFast(big_index) == EntryType::Mapped) {
+                const DAddr dev_addr =
+                    (static_cast<DAddr>(big_page_table_dev.GetUnchecked(big_index))
+                     << cpu_page_bits) +
+                    (gpu_addr & big_page_mask);
+                if ((dev_addr >> MaxwellDeviceMemoryManager::AS_BITS) == 0) [[likely]] {
+                    return memory.GetPointer<u8>(dev_addr);
+                }
+            } else {
+                const std::size_t small_index = gpu_addr >> page_bits;
+                if (GetSmallEntryFast(small_index) == EntryType::Mapped) [[likely]] {
+                    const DAddr dev_addr =
+                        (static_cast<DAddr>(page_table[small_index]) << cpu_page_bits) +
+                        (gpu_addr & page_mask);
+                    if ((dev_addr >> MaxwellDeviceMemoryManager::AS_BITS) == 0) [[likely]] {
+                        return memory.GetPointer<u8>(dev_addr);
+                    }
+                }
+            }
+        }
+        return GetPointerSlow(gpu_addr);
+    }
+
+    [[nodiscard]]
+#if defined(__clang__) || defined(__GNUC__)
+    [[gnu::always_inline]] inline
+#elif defined(_MSC_VER)
+    __forceinline
+#else
+    inline
+#endif
+    const u8* GetPointer(GPUVAddr gpu_addr) const noexcept {
+        if (gpu_addr < address_space_size) [[likely]] {
+            const std::size_t big_index = gpu_addr >> big_page_bits;
+            if (GetBigEntryFast(big_index) == EntryType::Mapped) {
+                const DAddr dev_addr =
+                    (static_cast<DAddr>(big_page_table_dev.GetUnchecked(big_index))
+                     << cpu_page_bits) +
+                    (gpu_addr & big_page_mask);
+                if ((dev_addr >> MaxwellDeviceMemoryManager::AS_BITS) == 0) [[likely]] {
+                    return memory.GetPointer<u8>(dev_addr);
+                }
+            } else {
+                const std::size_t small_index = gpu_addr >> page_bits;
+                if (GetSmallEntryFast(small_index) == EntryType::Mapped) [[likely]] {
+                    const DAddr dev_addr =
+                        (static_cast<DAddr>(page_table[small_index]) << cpu_page_bits) +
+                        (gpu_addr & page_mask);
+                    if ((dev_addr >> MaxwellDeviceMemoryManager::AS_BITS) == 0) [[likely]] {
+                        return memory.GetPointer<u8>(dev_addr);
+                    }
+                }
+            }
+        }
+        return GetPointerSlow(gpu_addr);
+    }
+
+    [[nodiscard]] const u8* GetDeviceSpan(DAddr dev_addr, std::size_t size) const {
+        return memory.GetSpan(dev_addr, size);
+    }
+
+    [[nodiscard]] u8* GetDeviceSpan(DAddr dev_addr, std::size_t size) {
+        return memory.GetSpan(dev_addr, size);
+    }
 
     template <typename T>
     [[nodiscard]] inline T* GetPointer(GPUVAddr addr) noexcept {
@@ -128,6 +247,13 @@ public:
     /// FlushCaching hands the written ranges, merged, to the rasterizer's
     /// InvalidateConstantBufferData instead of InnerInvalidation.
     void WriteConstantBufferData(DAddr device_addr, const void* data, std::size_t size);
+    /// Whether device memory at [device_addr, device_addr + size) already holds `data`.
+    [[nodiscard]] bool ConstantBufferDataMatches(DAddr device_addr, const void* data,
+                                                 std::size_t size);
+    /// Whether guest CPU writes to every page of [device_addr, device_addr + size) notify.
+    [[nodiscard]] bool IsDeviceRangeCached(DAddr device_addr, std::size_t size) const {
+        return memory.IsRangeCached(device_addr, size);
+    }
 
     /**
      * Checks if a gpu region can be simply read with a pointer.
@@ -171,7 +297,22 @@ public:
     bool IsMemoryDirty(GPUVAddr gpu_addr, size_t size,
                        VideoCommon::CacheType which = VideoCommon::CacheType::All) const;
 
+    struct StorageRangeInfo {
+        DAddr device_addr{};
+        GPUVAddr run_begin{};
+        GPUVAddr run_end{};
+        DAddr run_device_addr{};
+        u64 run_layout_end{};
+        size_t continuous_size{};
+        size_t layout_size{};
+        bool mapped{};
+    };
+
     size_t MaxContinuousRange(GPUVAddr gpu_addr, size_t size) const;
+
+    /// Fused lookup returning device address, enclosing run start, continuous range size (capped to
+    /// max_size), and memory layout size in a single MRU-cached run lookup.
+    [[nodiscard]] StorageRangeInfo ResolveStorageRange(GPUVAddr gpu_addr, size_t max_size) const;
 
     [[nodiscard]] u64 MapSerial() const {
         return map_serial.load(std::memory_order_acquire);
@@ -185,6 +326,12 @@ public:
 
     /// MaxContinuousRange by walking the page tables (the answer with Nx2Perf off).
     size_t MaxContinuousRangeUncached(GPUVAddr gpu_addr, size_t size) const;
+
+    /// GetSubmappedRange and GetSubmappedDeviceRange by walking the page tables.
+    boost::container::small_vector<std::pair<GPUVAddr, std::size_t>, 32>
+    GetSubmappedRangeUncached(GPUVAddr gpu_addr, std::size_t size) const;
+    boost::container::small_vector<std::pair<DAddr, std::size_t>, 32>
+    GetSubmappedDeviceRangeUncached(GPUVAddr gpu_addr, std::size_t size) const;
 
     bool IsWithinGPUAddressRange(GPUVAddr gpu_addr) const {
         return gpu_addr < address_space_size;
@@ -216,17 +363,36 @@ private:
     /// Immutable copy of the device-contiguous runs and the kind map that readers query without
     /// a lock; each thread swaps its copy when map_serial changes.
     struct MappingSnapshot {
+        static constexpr u64 SPLIT_LAYOUT_END = ~u64{0};
+
         struct Run {
             GPUVAddr begin;
             GPUVAddr end;
+            DAddr device_addr; ///< Where begin is mapped; the run is contiguous there too.
+            /// Exclusive GPUVA end of the uniform kind_map segment covering [begin, end):
+            /// 0 if PTEKind::INVALID, SPLIT_LAYOUT_END if [begin, end) spans multiple kind segments.
+            u64 layout_end;
         };
         std::vector<Run> runs;
         std::vector<std::pair<s64, PTEKind>> kinds;
     };
 
+    /// The segments GetSubmappedRangeImpl walks to, from the snapshot's runs: each run is one
+    /// segment, clipped to the range. Returns false for a range outside the address space.
+    template <bool is_gpu_address>
+    bool SubmappedRangeFromRuns(
+        GPUVAddr gpu_addr, std::size_t size,
+        boost::container::small_vector<
+            std::pair<std::conditional_t<is_gpu_address, GPUVAddr, DAddr>, std::size_t>, 32>&
+            result) const;
+
     /// Rebuilds the runs through the big pages a page table operation touched.
     void UpdateContinuousRuns(GPUVAddr gpu_addr, size_t size);
-    const MappingSnapshot& CurrentSnapshot() const;
+    const MappingSnapshot& CurrentSnapshot(u64* out_serial = nullptr) const;
+    const MappingSnapshot::Run* FindRunCached(GPUVAddr gpu_addr,
+                                              const MappingSnapshot*& out_snapshot) const;
+    [[nodiscard]] static size_t LayoutSizeFromKinds(
+        const std::vector<std::pair<s64, PTEKind>>& kinds, GPUVAddr gpu_addr) noexcept;
 
     void ReadBlockImpl(GPUVAddr gpu_src_addr, void* dest_buffer, std::size_t size, VideoCommon::CacheType which, bool unsafe,
                        std::source_location caller) const;
@@ -276,6 +442,55 @@ private:
         Mapped = 2,
     };
 
+    [[nodiscard]]
+#if defined(__clang__) || defined(__GNUC__)
+    [[gnu::always_inline]] inline
+#elif defined(_MSC_VER)
+    __forceinline
+#else
+    inline
+#endif
+    EntryType GetBigEntryFast(std::size_t big_index) const noexcept {
+        const u64 entry_mask = big_entries[big_index >> 5];
+        const std::size_t sub_index = big_index & 31U;
+        return static_cast<EntryType>((entry_mask >> (2U * sub_index)) & 0x03ULL);
+    }
+
+    [[nodiscard]]
+#if defined(__clang__) || defined(__GNUC__)
+    [[gnu::always_inline]] inline
+#elif defined(_MSC_VER)
+    __forceinline
+#else
+    inline
+#endif
+    EntryType GetSmallEntryFast(std::size_t small_index) const noexcept {
+        const u64 entry_mask = entries[small_index >> 5];
+        const std::size_t sub_index = small_index & 31U;
+        return static_cast<EntryType>((entry_mask >> (2U * sub_index)) & 0x03ULL);
+    }
+
+#if defined(__clang__) || defined(__GNUC__)
+    [[gnu::noinline, gnu::cold]]
+#elif defined(_MSC_VER)
+    __declspec(noinline)
+#endif
+    [[nodiscard]] std::optional<DAddr> GpuToCpuAddressSlow(GPUVAddr addr) const noexcept;
+
+#if defined(__clang__) || defined(__GNUC__)
+    [[gnu::noinline, gnu::cold]]
+#elif defined(_MSC_VER)
+    __declspec(noinline)
+#endif
+    [[nodiscard]] u8* GetPointerSlow(GPUVAddr addr) noexcept;
+
+#if defined(__clang__) || defined(__GNUC__)
+    [[gnu::noinline, gnu::cold]]
+#elif defined(_MSC_VER)
+    __declspec(noinline)
+#endif
+    [[nodiscard]] const u8* GetPointerSlow(GPUVAddr addr) const noexcept;
+
     std::vector<u64> entries;
     std::vector<u64> big_entries;
 
@@ -294,6 +509,8 @@ private:
     boost::container::small_vector<std::pair<DAddr, std::size_t>, 32> page_stash2{};
 
     bool native_tiling{};
+    /// What this address space maps, for a GPU trace that starts later (gpu_trace/recorder.h).
+    VideoCommon::GpuTrace::MapLog trace_maps;
     mutable std::mutex guard;
     /// Bumped after each page table change; readers keep their MappingSnapshot until then.
     std::atomic<u64> map_serial{};
@@ -312,10 +529,12 @@ private:
     static constexpr size_t continuous_bits = 64;
 
     const size_t unique_identifier;
+    const u64 instance_id;
     VideoCommon::InvalidationAccumulator accumulator;
     boost::container::small_vector<std::pair<DAddr, std::size_t>, 32> constant_buffer_writes;
 
     static std::atomic<size_t> unique_identifier_generator;
+    static std::atomic<u64> instance_id_generator;
 
     Common::ScratchBuffer<u8> tmp_buffer;
 };

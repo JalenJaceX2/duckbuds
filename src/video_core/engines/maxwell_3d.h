@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <type_traits>
@@ -25,8 +26,8 @@
 #include "video_core/engines/engine_upload.h"
 #include "video_core/gpu.h"
 #include "video_core/macro.h"
+#include "video_core/nx2_backx.h"
 #include "video_core/nx2_fast_draw.h"
-#include "video_core/nx2_list_grid.h"
 #include "video_core/nx2_perf.h"
 #include "video_core/textures/texture.h"
 #include "video_core/engines/maxwell_3d.h"
@@ -35,12 +36,21 @@ namespace Core {
 class System;
 }
 
+namespace VideoCommon::GpuTrace {
+struct StateAccess;
+}
+
 namespace Tegra {
 class MemoryManager;
 }
 
 namespace VideoCommon {
 class GpuSplit;
+}
+
+namespace VideoCommon::Nx2RenderView {
+class Writes;
+void NoteWrite(Writes& writes, u32 index) noexcept;
 }
 
 namespace VideoCore {
@@ -62,6 +72,8 @@ namespace Tegra::Engines {
 #define MAXWELL3D_REG_INDEX(field_name) (offsetof(Maxwell3D::Regs, field_name) / sizeof(u32))
 
 class Maxwell3D final : public EngineInterface {
+    friend struct ::VideoCommon::GpuTrace::StateAccess;
+
 public:
     explicit Maxwell3D(MemoryManager& memory_manager);
     ~Maxwell3D();
@@ -3187,7 +3199,8 @@ public:
 
     /// Root tables: eight 256-byte tables written inline (method 0x504 selects a table, bits 0-2,
     /// and a byte offset, bits 8-15; each 0x508 writes the next word) that shaders read as constant
-    /// banks 24-31. NVN2 keeps push constants in bank 24, which the Ampere lowering reads as bank 17.
+    /// banks 24-31. NVN2 keeps push constants in bank 24. The Ampere lowering reads them all from
+    /// bank 17, table n at byte n * 256.
     struct RootTables {
         static constexpr u32 SelectMethod = 0x504 / 4;
         static constexpr u32 LoadMethod = 0x508 / 4;
@@ -3209,6 +3222,26 @@ public:
     void CallConstBufferWords(Core::System& system, const u32* methods, const u32* arguments,
                               u32 count);
 
+    /// Direct variant called by GpuSplit::Execute for Kind::CbWords without constructing a
+    /// temporary methods[64] or values[64] array on the common path.
+    void CallConstBufferWordsDirect(Core::System& system, u32 mode, u32 first_off,
+                                    const u8* offsets, const u32* arguments, u32 count);
+
+    /// Batched CB bind descriptor matching GpuSplit::PendingCbBind bit-for-bit.
+    struct BatchedCbBind {
+        static constexpr u32 RegOnlyFlag = 1U << 31;
+        static constexpr u32 StageShift = 28;
+        static constexpr u32 StageMask = 0x7U;
+        static constexpr u32 SizeMask = (1U << 28) - 1;
+        u32 raw_config{};
+        /// bit 31 = RegOnlyFlag; bits 28..30 = stage (0..4); bits 0..27 = CB size in bytes
+        u32 meta_size{};
+        GPUVAddr gpu_addr{};
+    };
+    static_assert(sizeof(BatchedCbBind) == 16);
+    static_assert(std::is_trivially_copyable_v<BatchedCbBind>);
+    void ApplyCbBinds(Core::System& system, std::span<const BatchedCbBind> binds);
+
     /// No write of a state block ends fast draw reuse (WriteStateRegisters).
     static constexpr u32 NoBreak = ~0U;
     /// GpuSplit's back: state register writes the front sent as one entry (GpuSplit::StateWrite),
@@ -3218,17 +3251,29 @@ public:
     /// EDEN_NX2_REG_BLOCK_VERIFY=1 also runs them one by one and compares.
     void WriteStateRegisters(Core::System& system, std::span<const u64, 4> flags,
                              std::span<const u64> writes, u32 last_break);
+    void WriteStateRegisterSingle(Core::System& system, u32 method, u32 value, u8 flag0, u8 flag1,
+                                  bool has_break);
 
     /// GPU thread split with macros on its front half (gpu_split.h, EDEN_NX2_SPLIT=2), called by
     /// the front instead of CallMethod: runs macros and macro uploads against a copy of the
     /// registers and sends the register writes to the back thread.
+    struct FrontState;
+    FrontState& Front(Core::System& system, VideoCommon::GpuSplit& split);
     void FrontCallMethod(Core::System& system, VideoCommon::GpuSplit& split, u32 method,
                          u32 argument, bool is_last_call);
+    void FrontCallMethodWithState(Core::System& system, VideoCommon::GpuSplit& split,
+                                  FrontState& state, u32 method, u32 argument, bool is_last_call);
     void FrontCallMultiMethod(Core::System& system, VideoCommon::GpuSplit& split, u32 method,
                               const u32* base_start, u32 amount, u32 methods_pending);
-    /// List-fed grid macros (nx2_list_grid.h): the markers of the data RAM, which the compute
-    /// engine shares and stores them in (KeplerCompute::FrontTakeListGrid).
-    Nx2ListGrid::GridMarker grid_marker;
+    void FrontCallIncreasing(Core::System& system, VideoCommon::GpuSplit& split, u32 method,
+                             const u32* args, u32 count, u32 methods_pending);
+    void FrontCallIncreasingWithState(Core::System& system, VideoCommon::GpuSplit& split,
+                                      FrontState& state, u32 method, const u32* args, u32 count,
+                                      u32 methods_pending);
+    void FrontCallMacroSpan(Core::System& system, VideoCommon::GpuSplit& split, u32 method,
+                            std::span<const u32> args);
+    void FrontCallMacroSpanWithState(Core::System& system, VideoCommon::GpuSplit& split,
+                                     FrontState& state, u32 method, std::span<const u32> args);
 
     bool ShouldExecute() const {
         return execute_on;
@@ -3242,14 +3287,182 @@ public:
         return *rasterizer;
     }
 
+    struct BitSet256 {
+        std::array<u64, 4> words{};
+
+        struct Reference {
+            BitSet256& set;
+            std::size_t pos;
+
+            Reference& operator=(bool value) noexcept {
+                const u64 bit = u64{1} << (pos & 63);
+                if (value) {
+                    set.words[pos >> 6] |= bit;
+                } else {
+                    set.words[pos >> 6] &= ~bit;
+                }
+                return *this;
+            }
+            Reference& operator=(const Reference& other) noexcept {
+                return *this = static_cast<bool>(other);
+            }
+            operator bool() const noexcept {
+                return ((set.words[pos >> 6] >> (pos & 63)) & 1ULL) != 0;
+            }
+            bool operator~() const noexcept {
+                return !static_cast<bool>(*this);
+            }
+            Reference& flip() noexcept {
+                set.words[pos >> 6] ^= u64{1} << (pos & 63);
+                return *this;
+            }
+        };
+
+        constexpr BitSet256() noexcept = default;
+
+        [[nodiscard]] constexpr bool operator[](std::size_t pos) const noexcept {
+            return ((words[pos >> 6] >> (pos & 63)) & 1ULL) != 0;
+        }
+        [[nodiscard]] Reference operator[](std::size_t pos) noexcept {
+            return Reference{*this, pos};
+        }
+        [[nodiscard]] constexpr bool test(std::size_t pos) const noexcept {
+            return (*this)[pos];
+        }
+        constexpr BitSet256& set() noexcept {
+            words = {~u64{0}, ~u64{0}, ~u64{0}, ~u64{0}};
+            return *this;
+        }
+        constexpr BitSet256& set(std::size_t pos, bool value = true) noexcept {
+            const u64 bit = u64{1} << (pos & 63);
+            if (value) {
+                words[pos >> 6] |= bit;
+            } else {
+                words[pos >> 6] &= ~bit;
+            }
+            return *this;
+        }
+        constexpr BitSet256& reset() noexcept {
+            words = {};
+            return *this;
+        }
+        constexpr BitSet256& reset(std::size_t pos) noexcept {
+            words[pos >> 6] &= ~(u64{1} << (pos & 63));
+            return *this;
+        }
+        constexpr BitSet256& flip() noexcept {
+            for (u64& w : words) {
+                w = ~w;
+            }
+            return *this;
+        }
+        constexpr BitSet256& flip(std::size_t pos) noexcept {
+            words[pos >> 6] ^= u64{1} << (pos & 63);
+            return *this;
+        }
+        [[nodiscard]] constexpr bool any() const noexcept {
+            return (words[0] | words[1] | words[2] | words[3]) != 0;
+        }
+        [[nodiscard]] constexpr bool none() const noexcept {
+            return !any();
+        }
+        [[nodiscard]] constexpr bool all() const noexcept {
+            return (words[0] & words[1] & words[2] & words[3]) == ~u64{0};
+        }
+        [[nodiscard]] constexpr std::size_t count() const noexcept {
+            std::size_t total = 0;
+            for (u64 w : words) {
+                while (w != 0) {
+                    w &= w - 1;
+                    ++total;
+                }
+            }
+            return total;
+        }
+        [[nodiscard]] constexpr std::size_t size() const noexcept {
+            return 256;
+        }
+        constexpr void SetBit(std::size_t pos) noexcept {
+            words[pos >> 6] |= u64{1} << (pos & 63);
+        }
+        constexpr void ClearBit(std::size_t pos) noexcept {
+            words[pos >> 6] &= ~(u64{1} << (pos & 63));
+        }
+        constexpr void OrWords(std::span<const u64, 4> mask) noexcept {
+            words[0] |= mask[0];
+            words[1] |= mask[1];
+            words[2] |= mask[2];
+            words[3] |= mask[3];
+        }
+        constexpr void ClearMask(const BitSet256& mask) noexcept {
+            words[0] &= ~mask.words[0];
+            words[1] &= ~mask.words[1];
+            words[2] &= ~mask.words[2];
+            words[3] &= ~mask.words[3];
+        }
+        [[nodiscard]] constexpr bool Intersects(const BitSet256& mask) const noexcept {
+            return ((words[0] & mask.words[0]) | (words[1] & mask.words[1]) |
+                    (words[2] & mask.words[2]) | (words[3] & mask.words[3])) != 0;
+        }
+        [[nodiscard]] constexpr u64 Word(std::size_t i) const noexcept {
+            return words[i];
+        }
+        constexpr BitSet256& operator|=(const BitSet256& rhs) noexcept {
+            words[0] |= rhs.words[0];
+            words[1] |= rhs.words[1];
+            words[2] |= rhs.words[2];
+            words[3] |= rhs.words[3];
+            return *this;
+        }
+        constexpr BitSet256& operator&=(const BitSet256& rhs) noexcept {
+            words[0] &= rhs.words[0];
+            words[1] &= rhs.words[1];
+            words[2] &= rhs.words[2];
+            words[3] &= rhs.words[3];
+            return *this;
+        }
+        constexpr BitSet256& operator^=(const BitSet256& rhs) noexcept {
+            words[0] ^= rhs.words[0];
+            words[1] ^= rhs.words[1];
+            words[2] ^= rhs.words[2];
+            words[3] ^= rhs.words[3];
+            return *this;
+        }
+        [[nodiscard]] constexpr BitSet256 operator|(const BitSet256& rhs) const noexcept {
+            BitSet256 out{*this};
+            out |= rhs;
+            return out;
+        }
+        [[nodiscard]] constexpr BitSet256 operator&(const BitSet256& rhs) const noexcept {
+            BitSet256 out{*this};
+            out &= rhs;
+            return out;
+        }
+        [[nodiscard]] constexpr BitSet256 operator^(const BitSet256& rhs) const noexcept {
+            BitSet256 out{*this};
+            out ^= rhs;
+            return out;
+        }
+        [[nodiscard]] constexpr BitSet256 operator~() const noexcept {
+            BitSet256 out{*this};
+            out.flip();
+            return out;
+        }
+        [[nodiscard]] constexpr bool operator==(const BitSet256& rhs) const noexcept = default;
+    };
+
     struct DirtyState {
-        using Flags = std::bitset<(std::numeric_limits<u8>::max)() + 1>;
+        using Flags = BitSet256;
         using Table = std::array<u8, Regs::NUM_REGS>;
         using Tables = std::array<std::array<u8, Regs::NUM_REGS>, 2>;
 
         Flags flags;
         Tables tables{};
+        u8 pipeline_dirty_shadow{0xFF};
     } dirty;
+
+    /// EDEN_NX2_RENDER_VIEW_VERIFY: the words and bindings the next draw sends GPURender's view.
+    std::unique_ptr<VideoCommon::Nx2RenderView::Writes> render_view_writes;
 
     DrawManager draw_manager;
 
@@ -3295,6 +3508,8 @@ public:
     static bool IsFastDrawVertexBuffer(u32 method);
     /// A vertex attribute format, when vertex input is dynamic state.
     static bool IsFastDrawVertexFormat(u32 method);
+    /// Counter resets and the render enable mode: query state every draw applies itself.
+    static bool IsFastDrawQueryMethod(u32 method);
     void NoteFastDrawConstantData(GPUVAddr begin, GPUVAddr end);
     /// Writes constant buffer data at `offset` (`bytes` within the buffer) through the buffer
     /// CB_ADDRESS and CB_SIZE select, translated once per selection and memory map. False, having
@@ -3320,7 +3535,8 @@ private:
         const auto control = shadow_state.shadow_ram_control;
         if (control == Regs::ShadowRamControl::Track ||
             control == Regs::ShadowRamControl::TrackWithFilter) {
-            return shadow_state.reg_array[method] = argument;
+            shadow_state.reg_array[method] = argument;
+            return argument;
         }
         if (control == Regs::ShadowRamControl::Replay) {
             return shadow_state.reg_array[method];
@@ -3329,21 +3545,25 @@ private:
     }
 
     /// Stores a register's value and sets its dirty flags. Defined here for the same reason.
+    template <bool IsConstantBufferData = false>
     void ProcessDirtyRegisters(u32 method, u32 argument) {
         // The instances after the first are drawn together once their loop ends, and they must see
         // the state they were begun with: NVN's draw macros reset the base instance (and its copy
         // in c[0][0x644]) right after the loop, before the macro returns.
-        if (draw_manager.HasDeferredDraw() && !DrawManager::IsInstanceLoopMethod(method)) {
+        if (draw_manager.HasDeferredDraw() &&
+            (IsConstantBufferData || !DrawManager::IsInstanceLoopMethod(method))) {
             draw_manager.DrawDeferred(*this, true);
         }
         // A changed register that doesn't only parameterize the next draw ends fast draw reuse.
-        if (VideoCommon::Nx2FastDraw::Enabled() && regs.reg_array[method] != argument &&
-            !IsFastDrawParameter(method)) {
+        if (!IsConstantBufferData && VideoCommon::Nx2FastDraw::Enabled() &&
+            regs.reg_array[method] != argument && !IsFastDrawParameter(method)) {
             VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Register, method);
         }
         regs.reg_array[method] = argument;
-        for (const auto& table : dirty.tables) {
-            dirty.flags[table[method]] = true;
+        dirty.flags.SetBit(dirty.tables[0][method]);
+        dirty.flags.SetBit(dirty.tables[1][method]);
+        if (render_view_writes) [[unlikely]] {
+            VideoCommon::Nx2RenderView::NoteWrite(*render_view_writes, method);
         }
     }
 
@@ -3367,6 +3587,9 @@ private:
     void VerifyCallMethod(Core::System& system, u32 method, u32 method_argument, bool is_last_call);
     /// WriteStateRegisters' stores and flags.
     void StoreStateRegisters(std::span<const u64, 4> flags, std::span<const u64> writes);
+    LICHII_COLD_NO_INLINE void FinishStateRegistersPartial(std::span<const u64> writes,
+                                                           size_t chunk_start, u32 chunk_len,
+                                                           u32 changed_mask, bool tracked);
     /// EDEN_NX2_REG_BLOCK_VERIFY: StoreStateRegisters against a CallMethod of each write.
     void VerifyStateRegisters(Core::System& system, std::span<const u64, 4> flags,
                               std::span<const u64> writes, u32 last_break, bool changes);
@@ -3424,17 +3647,22 @@ private:
     VideoCommon::Nx2FastDraw::DeviceSpans fast_draw_header_spans;
     VideoCommon::Nx2FastDraw::DeviceSpans fast_draw_sampler_spans;
 
-    /// The constant buffer WriteBoundConstantBuffer last translated, and the state it read.
+    /// The constant buffers WriteBoundConstantBuffer recently translated (4-slot MRU).
     struct BoundConstantBuffer {
         GPUVAddr address{};
         u32 size{};
         u64 map_serial{};
+        u64 host_serial{};
         GPUVAddr tic{};
         u64 tic_size{};
         GPUVAddr tsc{};
         u64 tsc_size{};
         DAddr device{}; ///< 0: the general path writes its data
-    } bound_constant_buffer;
+        u8* host_ptr{};
+        u64 clean_filter_epoch{};
+        bool clean_of_caches{};
+    };
+    std::array<BoundConstantBuffer, 4> bound_constant_buffers{};
 
     VideoCore::RasterizerInterface* rasterizer = nullptr;
 
@@ -3470,14 +3698,32 @@ private:
     // model). Read per engine, not at static initialization, which runs before the frontend
     // loads nx2_switches.txt.
     const bool trace_first_method_writes = std::getenv("EDEN_NX2_3D_METHODS") != nullptr;
-    // EDEN_NX2_SKIP_SAME and EDEN_NX2_PERF_VERIFY, read per engine like the switch above. Every
+    // EDEN_NX2_SKIP_SAME and EDEN_NX2_PERF_VERIFY/_SLOW, read per engine like the switch above. Every
     // method checks them, so they are members rather than function statics (MSVC reads a
     // thread-local to check a static's initialization on every call).
     const bool skip_same_value_writes = [] {
         const char* value = std::getenv("EDEN_NX2_SKIP_SAME");
         return value == nullptr || value[0] != '0';
     }();
-    const bool perf_verify = VideoCommon::Nx2Perf::Verify();
+    // Read live at each call (one relaxed atomic load; the debug server's perf_slow/perf_flip
+    // change them at frame ends): every choice is per method, both paths leave the same state.
+    static bool perf_slow_method() {
+        return VideoCommon::Nx2Perf::Slow(VideoCommon::Nx2Perf::Site::MethodFast);
+    }
+    /// #1095's direct state register write in CallMethod. EDEN_NX2_DUSK_BACKX=off turns it off
+    /// for The Duskbloods: CallMethodFast, as before #1095.
+    static bool direct_state_write() {
+        return !VideoCommon::BackX::DuskOff(VideoCommon::BackX::DuskPiece::DirectStateWrite);
+    }
+    static bool perf_slow_cb_batch() {
+        return VideoCommon::Nx2Perf::Slow(VideoCommon::Nx2Perf::Site::MethodCbBatch);
+    }
+    // The Duskbloods' pre-#1585 path too. Live for the back's WriteStateRegisters (blocks applied
+    // one write at a time); the front decides whether to send blocks when it starts (Front).
+    static bool perf_slow_state_blocks() {
+        return VideoCommon::Nx2Perf::Slow(VideoCommon::Nx2Perf::Site::StateBlocks) ||
+               VideoCommon::BackX::DuskOff(VideoCommon::BackX::DuskPiece::StateBlocks);
+    }
     const bool reg_block_verify = [] {
         const char* value = std::getenv("EDEN_NX2_REG_BLOCK_VERIFY");
         return value != nullptr && value[0] == '1';
@@ -3499,20 +3745,25 @@ private:
 
     // Split GPU thread, macros on the front (FrontCallMethod): the front's state, and whether
     // the front owns the macro code and bindings (the back thread then leaves them alone).
-    struct FrontState;
-    FrontState& Front(Core::System& system, VideoCommon::GpuSplit& split);
     void ReleaseFront();
+    void FrontInvalidateCbBind();
+    void FrontBufferCbWord(VideoCommon::GpuSplit& split, FrontState& state, u8 offset,
+                           u32 argument);
+    void FrontBufferCbWordsContiguous(VideoCommon::GpuSplit& split, FrontState& state,
+                                      u8 first_offset, const u32* words, u32 count,
+                                      u32 start_cb_off);
     void FrontWrite(VideoCommon::GpuSplit& split, FrontState& state, u32 method, u32 argument,
                     bool is_last_call, bool from_macro);
-    void FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split, FrontState& state);
+    void FrontCaptureMmeWrite(const FrontState& state, u32 method, u32 value, bool from_macro);
+    void FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split, FrontState& state,
+                       std::span<const u32> external_params = {});
     bool FrontRunOnBack(Core::System& system, VideoCommon::GpuSplit& split, FrontState& state,
-                        const MacroEngine& engine, u32 start);
+                        const MacroEngine& engine, u32 start, std::span<const u32> params);
     u32 FrontRegister(VideoCommon::GpuSplit& split, FrontState& state, u32 method);
     bool FrontTakeOver(VideoCommon::GpuSplit& split, FrontState& state, u32 method);
     void FrontTrackInstanceLoop(FrontState& state, u32 method, u32 value);
     bool FrontSkipsLoopWrite(FrontState& state, u32 method, u32 value, bool shadow_kept);
-    void FrontNoteWrites(VideoCommon::GpuSplit& split, const FrontState& state, u32 method,
-                         u32 amount);
+    void FrontNoteWrites(VideoCommon::GpuSplit& split, FrontState& state, u32 method, u32 amount);
     void FrontDmaRead(VideoCommon::GpuSplit& split, FrontState& state, u32 macro, u32 method,
                       u32 count);
     void FrontNoteReport(VideoCommon::GpuSplit& split, const FrontState& state);
@@ -3520,6 +3771,12 @@ private:
     void FinishFrontMacro(Core::System& system);
     std::unique_ptr<FrontState> front;
     bool front_macros{};
+    const bool cb_bind_dedup = [] {
+        const char* value = std::getenv("EDEN_NX2_OPT_CB_BIND_DEDUP");
+        return value == nullptr || value[0] != '0';
+    }();
+    u64 cb_bind_map_serial{~u64{0}};
+    std::array<std::array<u8, Regs::MaxConstBuffers>, Regs::MaxShaderStage> cb_bind_valid{};
     // EDEN_NX2_SPLIT_VERIFY: the last SET_SHADOW_RAM_CONTROL writes each side saw (argument,
     // mode before, path), printed when the sides disagree.
     struct ControlWrite {

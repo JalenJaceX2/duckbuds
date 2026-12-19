@@ -4,15 +4,17 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdlib>
 #include <mutex>
 #include <cstring>
 #include <vector>
 #include "common/assert.h"
 #include "common/logging.h"
+#include "common/scope_exit.h"
+#include "common/settings.h"
 #include "core/core.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/service/nvdrv/core/container.h"
@@ -28,9 +30,12 @@
 #include "video_core/gpu.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/memory_manager.h"
+#include "video_core/nx2_perf.h"
 
 namespace Service::Nvidia::Devices {
 namespace {
+constexpr size_t GpfifoInlineEntries = 512;
+
 Tegra::CommandHeader BuildFenceAction(Tegra::Engines::Puller::FenceOperation op, u32 syncpoint_id) {
     Tegra::Engines::Puller::FenceAction result{};
     result.op.Assign(op);
@@ -80,7 +85,12 @@ NvResult nvhost_gpu::Ioctl1(DeviceFD fd, Ioctl command, std::span<const u8> inpu
         case 0x3:
             return WrapFixed(this, &nvhost_gpu::ChannelSetTimeout, input, output);
         case 0x8:
-            return WrapFixedVariable(this, &nvhost_gpu::SubmitGPFIFOBase1, input, output, fd, false);
+        case 0x1b: {
+            const auto result = WrapFixedVariable<GpfifoInlineEntries>(
+                this, &nvhost_gpu::SubmitGPFIFOBase1, input, output, fd, command.cmd == 0x1b);
+            LogGPFIFOSubmit(fd, command, 1, input, 0, output, result);
+            return result;
+        }
         case 0x9:
             return WrapFixed(this, &nvhost_gpu::AllocateObjectContext, input, output);
         case 0xb:
@@ -93,8 +103,6 @@ NvResult nvhost_gpu::Ioctl1(DeviceFD fd, Ioctl command, std::span<const u8> inpu
             return WrapFixed(this, &nvhost_gpu::AllocGPFIFOEx, input, output, fd);
         case 0x1a:
             return WrapFixed(this, &nvhost_gpu::AllocGPFIFOEx2, input, output, fd);
-        case 0x1b:
-            return WrapFixedVariable(this, &nvhost_gpu::SubmitGPFIFOBase1, input, output, fd, true);
         case 0x1d:
             return WrapFixed(this, &nvhost_gpu::ChannelSetTimeslice, input, output);
         default:
@@ -124,9 +132,12 @@ NvResult nvhost_gpu::Ioctl2(DeviceFD fd, Ioctl command, std::span<const u8> inpu
     switch (command.group) {
     case 'H':
         switch (command.cmd) {
-        case 0x1b:
-            return WrapFixedInlIn(this, &nvhost_gpu::SubmitGPFIFOBase2, input, inline_input,
-                                  output);
+        case 0x1b: {
+            const auto result = WrapFixedInlIn<GpfifoInlineEntries>(
+                this, &nvhost_gpu::SubmitGPFIFOBase2, input, inline_input, output);
+            LogGPFIFOSubmit(fd, command, 2, input, inline_input.size(), output, result);
+            return result;
+        }
         }
         break;
     }
@@ -409,6 +420,36 @@ static boost::container::small_vector<Tegra::CommandHeader, 512> BuildIncrementW
     return result;
 }
 
+void nvhost_gpu::LogGPFIFOSubmit(DeviceFD fd, Ioctl command, unsigned int ioctl_version,
+                                 std::span<const u8> input, size_t inline_size,
+                                 std::span<const u8> output, NvResult result) const {
+    if (!Common::Log::IsLevelEnabled(Common::Log::Class::Service_NVDRV, Common::Log::Level::Debug)) {
+        return;
+    }
+
+    IoctlSubmitGpfifo request{.flags = {.raw = 0}};
+    if (!input.empty()) {
+        std::memcpy(&request, input.data(), (std::min)(input.size(), sizeof(request)));
+    }
+    std::string reply_detail = "unavailable";
+    if (command.is_out != 0 && output.size() >= sizeof(IoctlSubmitGpfifo)) {
+        IoctlSubmitGpfifo reply{.flags = {.raw = 0}};
+        std::memcpy(&reply, output.data(), sizeof(reply));
+        reply_detail = fmt::format("detail_out={:#x} fence_out=({}, {})", reply.flags.raw,
+                                   reply.fence.id, reply.fence.value);
+    }
+
+    LOG_DEBUG(Service_NVDRV,
+              "GPFIFO submit Ioctl{} fd={} ioctl={:#010x} nv_result={:#x} "
+              "bytes(in/inline/out)={}/{}/{} entries={} flags_in={:#x} fence_in=({}, {}) "
+              "channel_syncpoint={} guest_value={} reply: {}",
+              ioctl_version, fd, command.raw, static_cast<u32>(result), input.size(), inline_size,
+              output.size(), request.num_entries, request.flags.raw, request.fence.id,
+              request.fence.value, channel_syncpoint,
+              system.Host1x().GetSyncpointManager().GetGuestSyncpointValue(channel_syncpoint),
+              reply_detail);
+}
+
 NvResult nvhost_gpu::SubmitGPFIFOImpl(IoctlSubmitGpfifo& params, Tegra::CommandList&& entries) {
     LOG_TRACE(Service_NVDRV, "called, gpfifo={:X}, num_entries={:X}, flags={:X}", params.address,
               params.num_entries, params.flags.raw);
@@ -448,7 +489,8 @@ NvResult nvhost_gpu::SubmitGPFIFOImpl(IoctlSubmitGpfifo& params, Tegra::CommandL
             const char* value = std::getenv("EDEN_NX2_PB_SNAPSHOT");
             return value == nullptr || value[0] != '0';
         }();
-        if (snapshot && channel_state->memory_manager && channel_state->payload) {
+        if (snapshot && !entries.command_lists.empty() && channel_state->memory_manager &&
+            channel_state->payload) {
             // Before the copy: a suspension during it must count as one after it.
             entries.snapshot_suspensions =
                 channel_state->payload->dma_pusher.suspensions.load(std::memory_order_acquire);
@@ -456,24 +498,32 @@ NvResult nvhost_gpu::SubmitGPFIFOImpl(IoctlSubmitGpfifo& params, Tegra::CommandL
             for (const auto& entry : entries.command_lists) {
                 words += entry.size;
             }
-            entries.submitted_words.resize(words);
-            entries.submitted_offsets.reserve(entries.command_lists.size());
+            const size_t list_count = entries.command_lists.size();
+            entries.submitted_offsets.resize(list_count);
+            u32* const offsets_ptr = entries.submitted_offsets.data();
+            if (words > 0) {
+                entries.submitted_words.resize(words);
+            }
+            auto* const words_ptr = entries.submitted_words.data();
             size_t offset = 0;
-            for (u32 i = 0; i < entries.command_lists.size(); ++i) {
+            for (u32 i = 0; i < list_count; ++i) {
                 const auto& entry = entries.command_lists[i];
-                entries.submitted_offsets.push_back(static_cast<u32>(offset));
+                offsets_ptr[i] = static_cast<u32>(offset);
+                const u32 entry_words = static_cast<u32>(entry.size);
+                if (entry_words == 0) [[unlikely]] {
+                    continue;
+                }
                 // GMMU maps run on the GPU thread (GPU::MapInOrder): an entry on addresses a
                 // queued map changes would copy as zeros (Pokopia's first lists). DmaPusher::Push
                 // copies it after the map instead.
-                const u64 bytes = static_cast<u64>(entry.size) * sizeof(u32);
-                if (system.GPU().IsMapPending(entry.addr, bytes)) {
+                const u64 bytes = static_cast<u64>(entry_words) * sizeof(u32);
+                if (gpu.IsMapPending(entry.addr, bytes)) {
                     entries.deferred_entries.push_back(i);
                 } else {
                     channel_state->memory_manager->ReadBlockUnsafe(
-                        entry.addr, entries.submitted_words.data() + offset,
-                        entry.size * sizeof(u32));
+                        entry.addr, words_ptr + offset, bytes);
                 }
-                offset += entry.size;
+                offset += entry_words;
             }
         }
     }
@@ -520,47 +570,64 @@ NvResult nvhost_gpu::SubmitGPFIFOImpl(IoctlSubmitGpfifo& params, Tegra::CommandL
     }
     flags.raw = 0;
 
-    static const bool sync_submit = [] {
+    // EDEN_NX2_SYNC_SUBMIT: unset = on for The Duskbloods only (its per-frame ring buffer is
+    // rewritten before the host has read it otherwise: red line artifacts), =1 every title, =0 off.
+    static const int sync_submit_env = [] {
         const char* value = std::getenv("EDEN_NX2_SYNC_SUBMIT");
-        return value != nullptr && value[0] != '0';
+        return value == nullptr ? -1 : value[0] != '0' ? 1 : 0;
     }();
-    if (g_nx2_driver && sync_submit && increment > 0) {
+    const bool sync_submit_switch =
+        sync_submit_env == 1 ||
+        (sync_submit_env == -1 && Settings::GetCurrentProgramID() == 0x0400D1D02399A000ULL);
+    // The debug server's perf_flip sync_submit overrides it per submit (each waits alone).
+    const bool sync_submit =
+        VideoCommon::Nx2Perf::LiveOr(VideoCommon::Nx2Perf::g_sync_submit, sync_submit_switch);
+    // EDEN_NX2_SYNC_SUBMIT_LAG=N: wait for the fence of the submit N back instead of this one, so
+    // the GPU thread records submit K while the game builds K+1 (unset or 0 = this submit).
+    static const size_t sync_lag = [] {
+        const char* value = std::getenv("EDEN_NX2_SYNC_SUBMIT_LAG");
+        return value == nullptr ? size_t{0} : static_cast<size_t>(std::strtoul(value, nullptr, 10));
+    }();
+    bool sync_wait = g_nx2_driver && sync_submit && increment > 0;
+    NvFence wait_fence = params.fence;
+    if (sync_wait && sync_lag > 0) {
+        sync_lag_fences.push_back(params.fence);
+        sync_wait = sync_lag_fences.size() > sync_lag;
+        if (sync_wait) {
+            wait_fence = sync_lag_fences.front();
+            sync_lag_fences.pop_front();
+        }
+    }
+    if (sync_wait) {
         lock.unlock();
+        const auto wait_begin = std::chrono::steady_clock::now();
+        SCOPE_EXIT {
+            VideoCommon::Nx2Perf::g_sync_submit_wait_ns.fetch_add(
+                static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now() - wait_begin)
+                                     .count()),
+                std::memory_order_relaxed);
+            VideoCommon::Nx2Perf::g_sync_submit_waits.fetch_add(1, std::memory_order_relaxed);
+        };
         auto& syncpoints = system.Host1x().GetSyncpointManager();
-        if (!syncpoints.IsReadyGuest(params.fence.id, params.fence.value)) {
-            struct Wake {
-                std::mutex mutex;
-                std::condition_variable cv;
-                bool done{};
-            };
-            auto wake = std::make_shared<Wake>();
-            syncpoints.RegisterGuestAction(params.fence.id, params.fence.value, [wake] {
-                {
-                    std::scoped_lock lk{wake->mutex};
-                    wake->done = true;
-                }
-                wake->cv.notify_all();
-            });
-            const auto deadline =
-                std::chrono::steady_clock::now() + std::chrono::milliseconds{2000};
-            std::unique_lock lk{wake->mutex};
-            while (!wake->done && system.IsPoweredOn()) {
-                const auto now = std::chrono::steady_clock::now();
-                if (now >= deadline) {
-                    break;
-                }
-                wake->cv.wait_for(
-                    lk, std::min(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now),
-                                 std::chrono::milliseconds{50}));
+        // Wait for the same guest syncpoint without allocating a callback for every submit.
+        const auto deadline = wait_begin + std::chrono::seconds{2};
+        while (!syncpoints.IsReadyGuest(wait_fence.id, wait_fence.value) &&
+               system.IsPoweredOn()) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline ||
+                syncpoints.WaitGuestUntil(wait_fence.id, wait_fence.value,
+                                          (std::min)(deadline, now + std::chrono::milliseconds{50}))) {
+                break;
             }
         }
         static std::atomic<u32> timeouts{};
-        if (!syncpoints.IsReadyGuest(params.fence.id, params.fence.value) &&
+        if (!syncpoints.IsReadyGuest(wait_fence.id, wait_fence.value) &&
             (timeouts.fetch_add(1, std::memory_order_relaxed) % 64) == 0) {
             LOG_WARNING(Service_NVDRV,
                         "nx2 sync submit timed out waiting for fence ({}, {}), current value={}",
-                        params.fence.id, params.fence.value,
-                        syncpoints.GetGuestSyncpointValue(params.fence.id));
+                        wait_fence.id, wait_fence.value,
+                        syncpoints.GetGuestSyncpointValue(wait_fence.id));
         }
     }
 
@@ -585,11 +652,11 @@ NvResult nvhost_gpu::SubmitGPFIFOBase1(IoctlSubmitGpfifo& params,
         return NvResult::InvalidSize;
     }
 
-    Tegra::CommandList entries(params.num_entries);
+    Tegra::CommandList entries(params.num_entries, boost::container::default_init);
     if (kickoff) {
         this->GetSessionMemory(fd).ReadBlock(params.address, entries.command_lists.data(),
                                              params.num_entries * sizeof(Tegra::CommandListHeader));
-    } else {
+    } else if (params.num_entries != 0) {
         std::memcpy(entries.command_lists.data(), commands.data(),
                     params.num_entries * sizeof(Tegra::CommandListHeader));
     }
@@ -604,9 +671,11 @@ NvResult nvhost_gpu::SubmitGPFIFOBase2(IoctlSubmitGpfifo& params,
         return NvResult::InvalidSize;
     }
 
-    Tegra::CommandList entries(params.num_entries);
-    std::memcpy(entries.command_lists.data(), commands.data(),
-                params.num_entries * sizeof(Tegra::CommandListHeader));
+    Tegra::CommandList entries(params.num_entries, boost::container::default_init);
+    if (params.num_entries != 0) {
+        std::memcpy(entries.command_lists.data(), commands.data(),
+                    params.num_entries * sizeof(Tegra::CommandListHeader));
+    }
     return SubmitGPFIFOImpl(params, std::move(entries));
 }
 

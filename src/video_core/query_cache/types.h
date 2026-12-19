@@ -2,10 +2,28 @@
 
 #pragma once
 
+#include <cstdlib>
+
 #include "common/common_funcs.h"
 #include "common/common_types.h"
+#include "common/settings.h"
 
 namespace VideoCommon {
+
+/// Whether fence-flagged payload reports stay synchronized (written inside SignalFence)
+/// instead of waiting for an asynchronous host fence completion. Off by default, as upstream:
+/// releasing them before the host GPU work finished let The Duskbloods read unfinished results
+/// (texture blinking on GPU accuracy Low). EDEN_NX2_SYNC_PAYLOAD_RELEASES=1 opts back in.
+[[nodiscard]] inline bool SyncPayloadReleasesEnabled() {
+    static const bool sync_releases = [] {
+        const char* value = std::getenv("EDEN_NX2_SYNC_PAYLOAD_RELEASES");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    return sync_releases && (Settings::IsGPUFenceBehaviorDefault()
+                                 ? !Settings::IsGPULevelHigh()
+                                 : !Settings::IsGPUFenceBehaviorBalanced() &&
+                                       !Settings::IsGPUFenceBehaviorAccurate());
+}
 
 enum class QueryPropertiesFlags : u32 {
     HasTimeout = 1 << 0,

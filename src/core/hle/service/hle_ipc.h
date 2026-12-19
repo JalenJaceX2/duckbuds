@@ -205,6 +205,13 @@ public:
     explicit HLERequestContext(Kernel::KernelCore& kernel, Core::Memory::Memory& memory, Kernel::KServerSession* session, Kernel::KThread* thread);
     ~HLERequestContext();
 
+    /// Releases per-request references and descriptors while keeping heap buffers for reuse.
+    void ReleaseRequest();
+
+    /// Rebinds a released/idle context for a new HLE request on the same session.
+    void ResetForRequest(Core::Memory::Memory& memory, Kernel::KServerSession* session,
+                         Kernel::KThread* thread);
+
     HLERequestContext(const HLERequestContext&) = delete;
     HLERequestContext& operator=(const HLERequestContext&) = delete;
 
@@ -304,6 +311,10 @@ public:
     std::size_t WriteBufferC(const void* buffer, std::size_t size,
                              std::size_t buffer_index = 0) const;
 
+    /// Helper function to copy the guest's current contents of buffer B or C into out
+    void ReadWriteBufferContents(std::span<u8> out, bool buffer_b,
+                                 std::size_t buffer_index = 0) const;
+
     /* Helper function to write a buffer using the appropriate buffer descriptor
      *
      * @tparam T an arbitrary container that satisfies the
@@ -388,7 +399,7 @@ public:
     }
 
     [[nodiscard]] Core::Memory::Memory& GetMemory() const {
-        return memory;
+        return *memory;
     }
 
     template <typename T>
@@ -441,7 +452,7 @@ private:
     std::optional<IPC::DomainMessageHeader> domain_message_header;
     std::weak_ptr<SessionRequestManager> manager{};
     Kernel::KernelCore& kernel;
-    Core::Memory::Memory& memory;
+    Core::Memory::Memory* memory;
 
     u64 pid{};
     u32_le command{};
